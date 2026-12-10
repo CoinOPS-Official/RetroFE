@@ -35,8 +35,16 @@ public:
     void     deInitializeFonts( ) override;
     void     initializeFonts( ) override;
     void     draw( ) override;
+    bool getContentDimensions(const ViewInfo& style, float& width, float& height) override;
 
 private:
+    bool contentView(const ViewInfo& style, ViewInfo& measured);
+    struct Measurement {
+        FontManager* font;
+        float size, tracking, width, height;
+    };
+    std::vector<Measurement> measurements_;
+    std::string measuredText_;
     std::string textData_;
     FontManager       *fontInst_;
     bool recycleAsText(const std::string& newText) override;

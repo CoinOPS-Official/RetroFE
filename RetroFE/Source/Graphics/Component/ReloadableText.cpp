@@ -405,9 +405,7 @@ void ReloadableText::ReloadTexture() {
         if (text.empty() && systemMode_)
             (void)config_.getProperty("collections." + page.getCollectionName() + "." + type_, text);
 
-        bool overwriteXML = false;
-        config_.getProperty(OPTION_OVERWRITEXML, overwriteXML);
-        if (text.empty() || overwriteXML)
+        if (text.empty() || config_.getBool(OPTION_OVERWRITEXML, false))
         {
             std::string text_tmp;
             selectedItem->getInfo(type_, text_tmp);

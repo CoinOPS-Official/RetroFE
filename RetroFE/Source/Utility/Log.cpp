@@ -34,7 +34,11 @@ Configuration* Logger::config_ = nullptr;
 
 bool Logger::initialize(std::string file, Configuration* config)
 {
-    // Open the log file in truncate mode to clear it, then switch to append mode
+    // Configuration import may request logging after every parsed line.
+    // Preserve the stream and early startup diagnostics.
+    config_ = config;
+    if (writeFileStream_.is_open()) return true;
+    writeFileStream_.clear();
     writeFileStream_.open(file.c_str(), std::ios::out | std::ios::trunc);
     if (!writeFileStream_.is_open()) {
         return false;
@@ -44,6 +48,7 @@ bool Logger::initialize(std::string file, Configuration* config)
     writeFileStream_.close();
     writeFileStream_.open(file.c_str(), std::ios::out | std::ios::app);
 
+    if (!writeFileStream_.is_open()) return false;
     cerrStream_ = std::cerr.rdbuf(writeFileStream_.rdbuf());
     coutStream_ = std::cout.rdbuf(writeFileStream_.rdbuf());
     config_ = config;
@@ -53,12 +58,10 @@ bool Logger::initialize(std::string file, Configuration* config)
 
 void Logger::deInitialize()
 {
-    if (writeFileStream_.is_open()) {
-        writeFileStream_.close();
-    }
-
-    std::cerr.rdbuf(cerrStream_);
-    std::cout.rdbuf(coutStream_);
+    if (cerrStream_) { std::cerr.rdbuf(cerrStream_); cerrStream_ = nullptr; }
+    if (coutStream_) { std::cout.rdbuf(coutStream_); coutStream_ = nullptr; }
+    if (writeFileStream_.is_open()) writeFileStream_.close();
+    config_ = nullptr;
 }
 
 
@@ -85,8 +88,9 @@ void Logger::write(Zone zone, const std::string& component, const std::string& m
     ss << "[" << timeStr << "." << std::setfill('0') << std::setw(3) << now_ms.count() << "] "
         << "[" << zoneStr << "] [" << component << "] " << message << std::endl;
 
-    std::cout << ss.str();
-    std::cout.flush();
+    auto& stream = zone == ZONE_ERROR ? std::cerr : std::cout;
+    stream << ss.str();
+    stream.flush();
 }
 
 bool Logger::isLevelEnabled(const std::string& zone, const std::string& component) {
@@ -99,7 +103,10 @@ bool Logger::isLevelEnabled(const std::string& zone, const std::string& componen
     static bool allowNone = false;
     static std::string level;
 
-    if (!config_) return false;
+    // Preserve errors before configuration/log-file setup on stderr.
+    if (!config_) return zone == "ERROR";
+    // Avoid freezing filters before the log setting has been parsed.
+    if (!config_->propertyExists(OPTION_LOG)) return zone == "ERROR";
 
     std::call_once(initFlag, []() {
         Logger::config_->getProperty(OPTION_LOG, level);
@@ -107,6 +114,7 @@ bool Logger::isLevelEnabled(const std::string& zone, const std::string& componen
         std::stringstream ss(level);
         std::string token;
         while (std::getline(ss, token, ',')) {
+            if (token.empty()) continue;
             size_t colonPos = token.find(':');
 
             if (token == "ALL") {

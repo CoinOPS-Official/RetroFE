@@ -37,6 +37,17 @@ Animation* AnimationEvents::getAnimation(std::string_view tween, int index) {
     return &group[index];
 }
 
+bool AnimationEvents::hasNonEmptyAnimation(std::string_view tween, int index) const {
+    auto itGroup = animationMap_.find(tween);
+    if (itGroup == animationMap_.end())
+        return false;
+    const auto& group = itGroup->second;
+    auto it = group.find(index);
+    if (it == group.end())
+        it = group.find(-1);
+    return it != group.end() && it->second.size() > 0;
+}
+
 const AnimationEvents::AnimationMap& AnimationEvents::getAnimationMap() const {
     return animationMap_;
 }

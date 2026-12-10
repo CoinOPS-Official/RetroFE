@@ -19,7 +19,7 @@
 #include <functional>
 
 // Represents the outcome of a wait/monitoring operation
-enum class WaitResult { ProcessExit, UserInput, Timeout, Error };
+enum class WaitResult { ProcessExit, ForegroundReleased, UserInput, Timeout, Error };
 
 // Callback for the UI to render a frame during a wait loop
 using FrameTickCallback = std::function<void()>;

@@ -15,15 +15,19 @@
  */
 #pragma once
 
-#include <vector>
-#include <string>
 #include <cstdint>
+#include <list>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #include <SDL3/SDL.h>
 
 #include "Component.h"
+#include "../GeometryBatch.h"
 #include "../../Database/GlobalHiScores.h"
 
- // Forward declarations
 class Configuration;
 class FontManager;
 struct HighScoreView;
@@ -42,26 +46,22 @@ public:
     void  freeGraphicsMemory() override;
     void  deInitializeFonts() override;
     void  initializeFonts() override;
+    bool  appendRenderState(uint64_t& hash) const override;
 
 private:
-    // --- Enums for state management ---
-
-    // Fade state for the composite/page
     enum class PagePhase {
-        Single,           // not crossfading
-        SnapshotPending,  // crossfade requested, waiting for snapshot
-        Crossfading       // actively fading prev ? current
+        Single,
+        SnapshotPending,
+        Crossfading
     };
 
-    // Fade state for QR overlay
     enum class QrPhase {
-        Hidden,       // table hidden (baseViewInfo.Alpha == 0)
-        WaitingDelay, // visible, counting the delay before first appearance
-        FadingIn,     // first-time delayed fade-in
-        Visible       // steady-state (after the one-time delay)
+        Hidden,
+        WaitingDelay,
+        FadingIn,
+        Visible
     };
 
-    // QR code placement options
     enum class QrPlacement {
         TopCentered,
         TopRight,
@@ -73,9 +73,15 @@ private:
         LeftMiddle
     };
 
+    struct TableMeasure0 {
+        float titleW0 = 0.0f;
+        std::vector<float> colW0;
+        float maxTableW0 = 0.0f;
+        float height0 = 0.0f;
+    };
 
-    // Per-table layout cache struct
     struct TableLayout {
+        int tableIndex = 0;
         float finalScale = 0.0f;
         float ratio = 1.0f;
         float panelW = 0.0f;
@@ -83,53 +89,109 @@ private:
         float anchorX = 0.0f;
         float anchorY = 0.0f;
         float drawX0 = 0.0f;
+        float lineH = 0.0f;
+        float colPad = 0.0f;
         float titleH = 0.0f;
         float headerH = 0.0f;
         float dataH = 0.0f;
-        std::vector<float> colW;  // per-column width at finalScale
-        SDL_FRect panelRect = { 0,0,0,0 }; // for QR positioning
-        // --- QR cache (one per table) ---
-        SDL_FRect qrDst{ 0,0,0,0 };  // final destination rect on the composite
-        int       qrSrcW = 0;      // QR texture size seen last time
+        float titleWidth = 0.0f;
+        size_t maxCols = 0;
+        std::vector<float> colW;
+        std::vector<float> headerWidths;
+        std::vector<float> cellWidths; // kRowsPerPage * maxCols, row-major
+        SDL_FRect panelRect = { 0,0,0,0 };
+        SDL_FRect qrDst{ 0,0,0,0 };
+        int       qrSrcW = 0;
         int       qrSrcH = 0;
-        bool      qrHave = false;  // this table actually has a QR
-        bool      qrDstDirty = true; // recompute when true
+        bool      qrHave = false;
+        bool      qrDstDirty = true;
     };
 
-    // --- Core rendering ---
-    void reloadTexture();
+    struct SnapshotGeomCache {
+        RetainedGeometry outline;
+        RetainedGeometry fill;
+        float originX = 0.0f;
+        float originY = 0.0f;
+        int layoutW = 0;
+        int layoutH = 0;
+        int monitor = -1;
+        int rot = -1;
+        bool mirror = false;
+        float containerX = 0.0f;
+        float containerY = 0.0f;
+        float containerW = 0.0f;
+        float containerH = 0.0f;
+        uint32_t textColorRgba = 0;
+        float letterSpacing = 0.0f;
+        FontManager* font = nullptr;
+        uint64_t fontGen = 0;
+        uint64_t atlasGen = 0;
+        bool valid = false;
+    };
 
-    // --- Grid baseline computation ---
+    struct PageSnapshot {
+        std::shared_ptr<const HighScoreView> view;
+        std::vector<TableLayout> layouts;
+        std::vector<std::string> gameIds;
+        int startIdx = 0;
+        int visibleCount = 0;
+        bool valid = false;
+        mutable std::shared_ptr<SnapshotGeomCache> geom;
+    };
+
+    struct SnapshotCacheEntry {
+        std::string key;
+        PageSnapshot snapshot;
+        bool gridBaselineValid = false;
+        int gridBaselineSlots = 0;
+        int gridBaselineCols = 0;
+        int gridBaselineRows = 0;
+        float gridBaselineCellW = 0.0f;
+        float gridBaselineCellH = 0.0f;
+        std::vector<float> gridBaselineRowMin;
+    };
+
+    struct QrCacheEntry {
+        std::string gameId;
+        SDL_Texture* tex = nullptr;
+        int w = 0;
+        int h = 0;
+    };
+
+    float measureTextExact_(FontManager* font, const std::string& text, float scale) const;
+    const HighScoreView& currentView_() const;
+    void reloadTexture();
+    void ensureBaseMeasurements_(FontManager* font);
     void computeGridBaseline_(FontManager* font,
         int totalTables, float compW, float compH,
         float baseScale);
 
-    // --- State helpers ---
-    void beginContext_(bool resetQr = true);      // new game/score context; reset everything
-    void beginPageFlip_();     // enter Crossfading; snapshot happens in reloadTexture()
+    std::pair<int, int> getQrSizeCached_(const std::string& gameId);
+    SDL_Texture* ensureQrTexture_(SDL_Renderer* renderer, const std::string& gameId, int& outW, int& outH);
+    void clearQrTextureCache_();
+    void invalidateSnapshotCache_();
+    uint64_t computeSnapshotAtlasGen_(FontManager* font, const PageSnapshot& snap) const;
+
+    bool drawSnapshotBatched_(SDL_Renderer* renderer, FontManager* font,
+        const PageSnapshot& snap, float originX, float originY,
+        float pageAlpha, float qrAlphaF, bool drawQrs,
+        int layoutW, int layoutH);
+    bool ensureFallbackTextures_(SDL_Renderer* renderer, int compositeW, int compositeH);
+    void renderSnapshotToFallback_(SDL_Renderer* renderer, FontManager* font,
+        const PageSnapshot& snap, float qrAlphaF, bool drawQrs);
+
+    void beginContext_(bool resetQr = true);
+    void beginPageFlip_();
     void computeAlphas_(float baseA,
-        float& prevCompA, float& newCompA) const;  // CHANGED: removed QR alphas
-
-    // One-shot snapshot helper used during crossfading
-    void snapshotPrevPage_(SDL_Renderer* r, int compositeW, int compositeH);
-
-    inline void setAlphaIfChanged_(SDL_Texture* tex, Uint8& cache, Uint8 a) const {
-        if (!tex) return;
-        if (cache != a) {
-            SDL_SetTextureAlphaMod(tex, a);
-            cache = a;
-        }
-    }
-
-    // Cached "last alpha" for hot textures we modulate during crossfade precomposite
-    mutable Uint8 prevPageAlphaCache_ = 255;
-    mutable Uint8 newPageAlphaCache_ = 255;
+        float& prevCompA, float& newCompA) const;
 
     // --- Change detection ---
-    std::string cachedIscoredId_;                    // last iscoredId string we processed
-    std::vector<std::string> cachedIds_;             // parsed ids from that string
-    std::unordered_map<std::string, uint64_t> lastSeenHashes_;  // gameId - last hash we rendered
+    std::string cachedIscoredId_;
+    std::vector<std::string> cachedIds_;
+    std::unordered_map<std::string, uint64_t> lastSeenHashes_;
     Item const* lastSelectedItem_ = nullptr;
+    uint64_t lastSeenGlobalRevision_ = 0;
+    uint64_t lastSeenQrRevision_ = 0;
 
     // --- Config / Font ---
     FontManager* fontInst_;
@@ -139,72 +201,72 @@ private:
     int          displayOffset_;
 
     // --- State / Resources ---
-
-    bool           tablesNeedRedraw_;    // Tables need re-rendering (data/geometry changed)
+    bool           wasVisible_ = false;
+    bool           tablesNeedRedraw_;
     bool           needsRedraw_;
-    HighScoreView highScoreTable_;
+    std::shared_ptr<const HighScoreView> highScoreTablePtr_;
+    std::vector<TableMeasure0> tableMeasures0_;
+    bool           measuresValid_ = false;
+    std::vector<std::string> currentGameIds_;
+    PageSnapshot   currentSnapshot_;
+    PageSnapshot   prevSnapshot_;
 
-    // Composite textures
-    SDL_Texture* tableTexture_;             // Tables only (cached until data/geometry changes)
-    SDL_Texture* intermediateTexture_;      // current page (tables + QRs composited together)
-    SDL_Texture* prevCompositeTexture_;     // previous page snapshot
-    SDL_Texture* crossfadeTexture_;  // Pre-composited crossfade result
+    // Lazy offscreen fallback targets (only created if rotated/reflected)
+    SDL_Texture* tableTexture_;
+    SDL_Texture* intermediateTexture_;
+    SDL_Texture* prevCompositeTexture_;
+    SDL_Texture* crossfadeTexture_;
 
     // --- Geometry cache ---
     float prevGeomW_;
     float prevGeomH_;
     float prevGeomFont_;
     float prevGeomLetterSpacing_ = 0.f;
-    int   compW_;               // composite texture width
-    int   compH_;               // composite texture height
+    int   compW_;
+    int   compH_;
 
-    // --- Grid rendering constants ---
     static constexpr int kRowsPerPage = 10;
 
-    // --- Grid configuration ---
-    int   gridColsHint_;        // 0 = auto near-square layout
-    float cellSpacingH_;        // horizontal spacing as fraction of width
-    float cellSpacingV_;        // vertical spacing as fraction of height
-    int   gridPageSize_;        // tables per page
-    float gridRotatePeriodSec_; // seconds before auto-flip to next page
+    int   gridColsHint_;
+    float cellSpacingH_;
+    float cellSpacingV_;
+    int   gridPageSize_;
+    float gridRotatePeriodSec_;
 
-    // --- Grid state ---
-    float gridTimerSec_;        // countdown to next page flip
-    int   gridPageIndex_;       // current page index
+    float gridTimerSec_;
+    int   gridPageIndex_;
 
-    // --- Grid layout baseline (computed per-geometry) ---
-    int   gridBaselineSlots_;   // slots per page
-    int   gridBaselineCols_;    // columns in grid
-    int   gridBaselineRows_;    // rows in grid
-    float gridBaselineCellW_;   // cell width
-    float gridBaselineCellH_;   // cell height
-    std::vector<float> gridBaselineRowMin_;  // per-row minimum scale
-    bool  gridBaselineValid_;   // true if baseline is computed
+    int   gridBaselineSlots_;
+    int   gridBaselineCols_;
+    int   gridBaselineRows_;
+    float gridBaselineCellW_;
+    float gridBaselineCellH_;
+    std::vector<float> gridBaselineRowMin_;
+    bool  gridBaselineValid_;
 
-    // --- Debounce ---
-    float reloadDebounceTimer_; // countdown in seconds
-    float reloadDebounceSec_;   // debounce duration
+    float reloadDebounceTimer_;
+    float reloadDebounceSec_;
 
-    // --- Page state ---
-    PagePhase pagePhase_;       // current page phase
-    float     pageT_;           // crossfade timer (0 to pageDurationSec_)
-    float     pageDurationSec_; // crossfade duration
+    PagePhase pagePhase_;
+    float     pageT_;
+    float     pageDurationSec_;
 
-    // --- QR state ---
-    QrPhase   qrPhase_;         // current QR phase
-    float     qrT_;             // QR delay/fade timer
-    float     qrDelaySec_;      // delay before QR first appears
-    float     qrFadeSec_;       // QR fade-in duration
+    QrPhase   qrPhase_;
+    float     qrT_;
+    float     qrDelaySec_;
+    float     qrFadeSec_;
+    QrPlacement qrPlacement_;
+    int         qrMarginPx_;
 
-    // QR surface cache (loaded once, reused during fade)
-    std::vector<SDL_Texture*> cachedQrTextures_;
-    std::vector<std::pair<int, int>> cachedQrSizes_;
-    std::vector<std::string> cachedQrGameIds_;
+    // Bounded LRU QR texture cache + 24-byte header size cache (zero scroll IMG_Load)
+    static constexpr size_t kMaxQrTextureCache = 32;
+    std::list<QrCacheEntry> qrTextureLru_;
+    std::unordered_map<std::string, std::list<QrCacheEntry>::iterator> qrTextureIndex_;
+    std::unordered_map<std::string, std::pair<int, int>> qrHeaderSizeCache_;
 
-    // --- QR configuration ---
-    QrPlacement qrPlacement_;   // where to place QR codes
-    int         qrMarginPx_;    // margin between QR and panel
+    static constexpr size_t kMaxSnapshotCache = 64;
+    std::list<SnapshotCacheEntry> snapshotCacheLru_;
+    std::unordered_map<std::string, std::list<SnapshotCacheEntry>::iterator> snapshotCacheIndex_;
 
-    // Layout cache (populated in Stage 1, reused in Stage 2)
     std::vector<TableLayout> cachedTableLayouts_;
 };

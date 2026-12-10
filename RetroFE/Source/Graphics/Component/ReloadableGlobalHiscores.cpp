@@ -24,20 +24,86 @@
 #include "../../SDL.h"
 #include <SDL3_image/SDL_image.h>
 #include "../Font.h"
+#include "../GeometryBatch.h"
 #include "../TextEngineAtlas.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 
- // ============================================================================
- // Constructor / Destructor
- // ============================================================================
-
-static inline void setAlphaIfChanged_(SDL_Texture* tex, Uint8& cache, Uint8 target) {
-    if (tex && cache != target) {
-        SDL_SetTextureAlphaMod(tex, target);
-        cache = target;
+namespace {
+    bool readPngDimensions(const std::string& path, int& outW, int& outH) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        unsigned char buf[24]{};
+        f.read(reinterpret_cast<char*>(buf), sizeof(buf));
+        if (f.gcount() != sizeof(buf)) return false;
+        static constexpr unsigned char kPngSig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+        if (std::memcmp(buf, kPngSig, sizeof(kPngSig)) != 0) return false;
+        if (std::memcmp(buf + 12, "IHDR", 4) != 0) return false;
+        const uint32_t w = (static_cast<uint32_t>(buf[16]) << 24) |
+            (static_cast<uint32_t>(buf[17]) << 16) |
+            (static_cast<uint32_t>(buf[18]) << 8) |
+            static_cast<uint32_t>(buf[19]);
+        const uint32_t h = (static_cast<uint32_t>(buf[20]) << 24) |
+            (static_cast<uint32_t>(buf[21]) << 16) |
+            (static_cast<uint32_t>(buf[22]) << 8) |
+            static_cast<uint32_t>(buf[23]);
+        if (w == 0 || h == 0 || w > 16384 || h > 16384) return false;
+        outW = static_cast<int>(w);
+        outH = static_cast<int>(h);
+        return true;
     }
+
+    enum class ColAlign { Left, Center, Right };
+    ColAlign colAlignFor(size_t idx, size_t nCols) {
+        if (nCols >= 4) {
+            if (idx == 0) return ColAlign::Left;
+            if (idx == 1) return ColAlign::Left;
+            if (idx == 2) return ColAlign::Right;
+            if (idx == 3) return ColAlign::Right;
+        }
+        return ColAlign::Center;
+    }
+
+    float alignX(float x, float colW, float textW, ColAlign a) {
+        switch (a) {
+        case ColAlign::Left:   return x + 1.0f;
+        case ColAlign::Center: return x + (colW - textW) * 0.5f;
+        case ColAlign::Right:  return x + (colW - textW);
+        }
+        return x;
+    }
+
+    float clampf(float v, float lo, float hi) {
+        return std::max(lo, std::min(v, hi));
+    }
+
+    float quantizeDown(float s) {
+        const float q = 64.f;
+        return std::max(0.f, std::floor(s * q) / q);
+    }
+
+    std::pair<int, int> computeVisibleRange(int totalTables, int pageIndex, int pageSize) {
+        if (pageSize <= 0) pageSize = 6;
+        if (totalTables <= 0) return { 0, 0 };
+        const int pageCount = std::max(1, (totalTables + pageSize - 1) / pageSize);
+        const int safePage = (pageIndex % pageCount + pageCount) % pageCount;
+        const int start = safePage * pageSize;
+        const int count = std::min(pageSize, totalTables - start);
+        return { start, count };
+    }
+
+    const HighScoreView& emptyGlobalHighScoreView() {
+        static const HighScoreView empty;
+        return empty;
+    }
+} // namespace
+
+const HighScoreView& ReloadableGlobalHiscores::currentView_() const {
+    return highScoreTablePtr_ ? *highScoreTablePtr_ : emptyGlobalHighScoreView();
 }
 
 ReloadableGlobalHiscores::ReloadableGlobalHiscores(
@@ -54,9 +120,8 @@ ReloadableGlobalHiscores::ReloadableGlobalHiscores(
     , baseColumnPadding_(baseColumnPadding)
     , baseRowPadding_(baseRowPadding)
     , displayOffset_(displayOffset)
-    , tablesNeedRedraw_(true)  // Tables need initial rendering
+    , tablesNeedRedraw_(true)
     , needsRedraw_(true)
-    , highScoreTable_()
     , tableTexture_(nullptr)
     , intermediateTexture_(nullptr)
     , prevCompositeTexture_(nullptr)
@@ -96,32 +161,127 @@ ReloadableGlobalHiscores::~ReloadableGlobalHiscores() {
     freeGraphicsMemory();
 }
 
-// ============================================================================
-// State Helper Functions
-// ============================================================================
+float ReloadableGlobalHiscores::measureTextExact_(FontManager* font, const std::string& text, float scale) const {
+    if (!font || text.empty()) return 0.0f;
+    const float targetHeight = scale * font->getMaxHeight();
+    const auto* mip = font->getMipLevelForHeight(targetHeight);
+    if (!mip || mip->height <= 0) return 0.0f;
+    auto* engine = font->getTextEngineAtlas(mip);
+    if (!engine) return 0.0f;
+    float width = 0.0f;
+    const float glyphScale = targetHeight / mip->height;
+    return engine->measure(text, glyphScale, width, glyphScale < 1.f, baseViewInfo.LetterSpacing) ? width : 0.0f;
+}
+
+std::pair<int, int> ReloadableGlobalHiscores::getQrSizeCached_(const std::string& gameId) {
+    if (gameId.empty()) return { 0, 0 };
+    auto texIt = qrTextureIndex_.find(gameId);
+    if (texIt != qrTextureIndex_.end()) {
+        return { texIt->second->w, texIt->second->h };
+    }
+    auto hdrIt = qrHeaderSizeCache_.find(gameId);
+    if (hdrIt != qrHeaderSizeCache_.end()) {
+        return hdrIt->second;
+    }
+    const std::string path = Configuration::absolutePath + "/iScored/qr/" + gameId + ".png";
+    int w = 0, h = 0;
+    if (!readPngDimensions(path, w, h)) {
+        w = 0;
+        h = 0;
+    }
+    qrHeaderSizeCache_[gameId] = { w, h };
+    return { w, h };
+}
+
+SDL_Texture* ReloadableGlobalHiscores::ensureQrTexture_(SDL_Renderer* renderer, const std::string& gameId,
+    int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (!renderer || gameId.empty()) return nullptr;
+
+    auto it = qrTextureIndex_.find(gameId);
+    if (it != qrTextureIndex_.end()) {
+        qrTextureLru_.splice(qrTextureLru_.end(), qrTextureLru_, it->second);
+        outW = it->second->w;
+        outH = it->second->h;
+        return it->second->tex;
+    }
+
+    // Evict LRU if full
+    if (qrTextureLru_.size() >= kMaxQrTextureCache) {
+        auto& oldest = qrTextureLru_.front();
+        if (oldest.tex) SDL_DestroyTexture(oldest.tex);
+        qrTextureIndex_.erase(oldest.gameId);
+        qrTextureLru_.pop_front();
+    }
+
+    const std::string path = Configuration::absolutePath + "/iScored/qr/" + gameId + ".png";
+    SDL_Texture* tex = nullptr;
+    int w = 0;
+    int h = 0;
+    if (SDL_Surface* surf = IMG_Load(path.c_str())) {
+        tex = SDL_CreateTextureFromSurface(renderer, surf);
+        if (tex) {
+            SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            w = surf->w;
+            h = surf->h;
+        }
+        SDL_DestroySurface(surf);
+    }
+
+    qrHeaderSizeCache_[gameId] = { w, h };
+    qrTextureLru_.push_back({ gameId, tex, w, h });
+    qrTextureIndex_[gameId] = std::prev(qrTextureLru_.end());
+    outW = w;
+    outH = h;
+    return tex;
+}
+
+void ReloadableGlobalHiscores::clearQrTextureCache_() {
+    for (auto& entry : qrTextureLru_) {
+        if (entry.tex) SDL_DestroyTexture(entry.tex);
+    }
+    qrTextureLru_.clear();
+    qrTextureIndex_.clear();
+}
+
+void ReloadableGlobalHiscores::invalidateSnapshotCache_() {
+    snapshotCacheLru_.clear();
+    snapshotCacheIndex_.clear();
+}
+
+uint64_t ReloadableGlobalHiscores::computeSnapshotAtlasGen_(FontManager* font, const PageSnapshot& snap) const {
+    if (!font || font->getMaxHeight() <= 0) return 0;
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        hash ^= v;
+        hash *= 1099511628211ULL;
+    };
+    for (int t = 0; t < snap.visibleCount && t < (int)snap.layouts.size(); ++t) {
+        const float targetHeight = snap.layouts[t].finalScale * font->getMaxHeight();
+        const auto* mip = font->getMipLevelForHeight(targetHeight);
+        if (!mip || mip->height <= 0) continue;
+        auto* engine = font->getTextEngineAtlas(mip);
+        if (!engine) continue;
+        mix(reinterpret_cast<uintptr_t>(engine));
+        mix(engine->atlasGeneration());
+    }
+    return hash;
+}
 
 void ReloadableGlobalHiscores::beginContext_(bool resetQr) {
     pagePhase_ = PagePhase::Single;
     pageT_ = 0.f;
 
-    // IMPORTANT:
-    // When the selected item changes we may be in a debounce window before reloadTexture()
-    // rebuilds the table set for the new item. During that window, update()'s page-rotation
-    // logic must not compute a new grid baseline from the previous item's table set.
-    // Nulling this pointer prevents stale baselines (e.g., multi-table -> single-table).
-    highScoreTable_ = HighScoreView();
+    highScoreTablePtr_.reset();
+    tableMeasures0_.clear();
+    measuresValid_ = false;
+    prevSnapshot_.valid = false;
 
     if (resetQr) {
         qrPhase_ = QrPhase::Hidden;
         qrT_ = 0.f;
-
-        // Clear QR texture cache when game changes
-        for (SDL_Texture* tex : cachedQrTextures_) {
-            if (tex) SDL_DestroyTexture(tex);
-        }
-        cachedQrTextures_.clear();
-        cachedQrSizes_.clear();
-        cachedQrGameIds_.clear();
     }
 
     gridPageIndex_ = 0;
@@ -136,62 +296,26 @@ void ReloadableGlobalHiscores::beginContext_(bool resetQr) {
         SDL_DestroyTexture(prevCompositeTexture_);
         prevCompositeTexture_ = nullptr;
     }
-
-    // NEW: Clear layout cache
-    cachedTableLayouts_.clear();
 }
 
 void ReloadableGlobalHiscores::beginPageFlip_() {
-    pagePhase_ = PagePhase::SnapshotPending;
+    if (currentSnapshot_.valid) {
+        prevSnapshot_ = currentSnapshot_;
+        pagePhase_ = PagePhase::Crossfading;
+    } else {
+        pagePhase_ = PagePhase::SnapshotPending;
+    }
     pageT_ = 0.f;
 
     needsRedraw_ = true;
-    tablesNeedRedraw_ = true;  // Different page = different tables
-    reloadDebounceTimer_ = reloadDebounceSec_;
-}
-
-void ReloadableGlobalHiscores::snapshotPrevPage_(SDL_Renderer* r, int compositeW, int compositeH) {
-    // If we already have a snapshot, don't recreate
-    if (prevCompositeTexture_) return;
-
-    // Safety check - need something to snapshot
-    if (!intermediateTexture_) return;
-
-    // Create texture to hold previous composite (tables + QRs together)
-    prevCompositeTexture_ = SDL_CreateTexture(
-        r,
-        SDL_PIXELFORMAT_ABGR8888,
-        SDL_TEXTUREACCESS_TARGET,
-        compositeW,
-        compositeH
-    );
-    SDL_SetTextureBlendMode(prevCompositeTexture_, SDL_BLENDMODE_BLEND);
-
-    if (!prevCompositeTexture_) {
-        Logger::write(Logger::ZONE_ERROR, "ReloadableGlobalHiscores",
-            "Failed to create prevCompositeTexture_");
-        return;
-    }
-
-    // Copy current composite (which includes QRs) into prev
-    SDL_Texture* oldRT = SDL_GetRenderTarget(r);
-    SDL_SetRenderTarget(r, prevCompositeTexture_);
-    { SDL_RenderTexture(r, intermediateTexture_, nullptr, nullptr); }
-    SDL_SetRenderTarget(r, oldRT);
-
-    // Transition from SnapshotPending → Crossfading
-    if (pagePhase_ == PagePhase::SnapshotPending) {
-        pagePhase_ = PagePhase::Crossfading;
-        pageT_ = 0.f;
-    }
+    tablesNeedRedraw_ = true;
+    reloadDebounceTimer_ = 0.f;
 }
 
 void ReloadableGlobalHiscores::computeAlphas_(
     float baseA,
     float& prevCompA,
     float& newCompA) const {
-
-    // Compute crossfade interpolation factor
     float t = (pageDurationSec_ > 0.f) ? (pageT_ / pageDurationSec_) : 1.f;
     t = std::clamp(t, 0.f, 1.f);
 
@@ -200,45 +324,22 @@ void ReloadableGlobalHiscores::computeAlphas_(
         newCompA = baseA * t;
     }
     else {
-        // Single OR SnapshotPending → show current composite at full alpha
         prevCompA = 0.f;
         newCompA = baseA;
     }
 }
 
-// ============================================================================
-// Resource Management
-// ============================================================================
-
 void ReloadableGlobalHiscores::allocateGraphicsMemory() {
     Component::allocateGraphicsMemory();
 
-    // Clear all renderer-specific resources
-    if (tableTexture_) {
-        SDL_DestroyTexture(tableTexture_);
-        tableTexture_ = nullptr;
-    }
-    if (intermediateTexture_) {
-        SDL_DestroyTexture(intermediateTexture_);
-        intermediateTexture_ = nullptr;
-    }
-    if (prevCompositeTexture_) {
-        SDL_DestroyTexture(prevCompositeTexture_);
-        prevCompositeTexture_ = nullptr;
-    }
-    if (crossfadeTexture_) {
-        SDL_DestroyTexture(crossfadeTexture_);
-        crossfadeTexture_ = nullptr;
-    }
-    // Clear QR texture cache (renderer changed)
-    for (SDL_Texture* tex : cachedQrTextures_) {
-        if (tex) SDL_DestroyTexture(tex);
-    }
-    cachedQrTextures_.clear();
-    cachedQrSizes_.clear();
-    cachedQrGameIds_.clear();
-
-    // Force full redraw
+    if (tableTexture_) { SDL_DestroyTexture(tableTexture_); tableTexture_ = nullptr; }
+    if (intermediateTexture_) { SDL_DestroyTexture(intermediateTexture_); intermediateTexture_ = nullptr; }
+    if (prevCompositeTexture_) { SDL_DestroyTexture(prevCompositeTexture_); prevCompositeTexture_ = nullptr; }
+    if (crossfadeTexture_) { SDL_DestroyTexture(crossfadeTexture_); crossfadeTexture_ = nullptr; }
+    clearQrTextureCache_();
+    invalidateSnapshotCache_();
+    measuresValid_ = false;
+    tableMeasures0_.clear();
     tablesNeedRedraw_ = true;
     needsRedraw_ = true;
 
@@ -247,88 +348,49 @@ void ReloadableGlobalHiscores::allocateGraphicsMemory() {
 
 void ReloadableGlobalHiscores::freeGraphicsMemory() {
     Component::freeGraphicsMemory();
+    clearQrTextureCache_();
+    invalidateSnapshotCache_();
+    qrHeaderSizeCache_.clear();
 
-    // Free QR textures
-    for (SDL_Texture* tex : cachedQrTextures_) {
-        if (tex) SDL_DestroyTexture(tex);
-    }
-    cachedQrTextures_.clear();
-    cachedQrSizes_.clear();
-    cachedQrGameIds_.clear();
-
-    if (tableTexture_) {
-        SDL_DestroyTexture(tableTexture_);
-        tableTexture_ = nullptr;
-    }
-
-    if (intermediateTexture_) {
-        SDL_DestroyTexture(intermediateTexture_);
-        intermediateTexture_ = nullptr;
-    }
-
-    if (prevCompositeTexture_) {
-        SDL_DestroyTexture(prevCompositeTexture_);
-        prevCompositeTexture_ = nullptr;
-    }
-
-    if (crossfadeTexture_) {
-        SDL_DestroyTexture(crossfadeTexture_);
-        crossfadeTexture_ = nullptr;
-    }
+    if (tableTexture_) { SDL_DestroyTexture(tableTexture_); tableTexture_ = nullptr; }
+    if (intermediateTexture_) { SDL_DestroyTexture(intermediateTexture_); intermediateTexture_ = nullptr; }
+    if (prevCompositeTexture_) { SDL_DestroyTexture(prevCompositeTexture_); prevCompositeTexture_ = nullptr; }
+    if (crossfadeTexture_) { SDL_DestroyTexture(crossfadeTexture_); crossfadeTexture_ = nullptr; }
+    currentSnapshot_.valid = false;
+    prevSnapshot_.valid = false;
 }
 
 void ReloadableGlobalHiscores::deInitializeFonts() {
-    if (fontInst_) {
-        fontInst_->deInitialize();
-    }
+    invalidateSnapshotCache_();
+    if (currentSnapshot_.geom) currentSnapshot_.geom->valid = false;
+    if (prevSnapshot_.geom) prevSnapshot_.geom->valid = false;
+    measuresValid_ = false;
+    tableMeasures0_.clear();
+    if (fontInst_) fontInst_->deInitialize();
 }
 
 void ReloadableGlobalHiscores::initializeFonts() {
-    if (fontInst_) {
-        fontInst_->initialize();
-    }
+    invalidateSnapshotCache_();
+    if (currentSnapshot_.geom) currentSnapshot_.geom->valid = false;
+    if (prevSnapshot_.geom) prevSnapshot_.geom->valid = false;
+    measuresValid_ = false;
+    tableMeasures0_.clear();
+    if (fontInst_) fontInst_->initialize();
 }
-
-// ============================================================================
-// Signature & Change Detection
-// ============================================================================
-
-// Returns {startIndex, count} for the current page
-static inline std::pair<int, int> computeVisibleRange(
-    int totalTables,
-    int pageIndex,
-    int pageSize) {
-    if (pageSize <= 0) pageSize = 6;
-    if (totalTables <= 0) return { 0, 0 };
-
-    const int pageCount = std::max(1, (totalTables + pageSize - 1) / pageSize);
-    const int safePage = (pageIndex % pageCount + pageCount) % pageCount;
-    const int start = safePage * pageSize;
-    const int count = std::min(pageSize, totalTables - start);
-
-    return { start, count };
-}
-
-// ============================================================================
-// Update
-// ============================================================================
 
 bool ReloadableGlobalHiscores::update(float dt) {
-    // Sanitize delta time
     if (!std::isfinite(dt)) dt = 0.f;
     dt = std::clamp(dt, 0.f, 0.25f);
 
+    const bool componentDone = Component::update(dt);
     const bool visible = (baseViewInfo.Alpha > 0.0f);
 
-    // --- 1. Update state machines ---
-    // Only advance crossfade timer when actually crossfading
     if (pagePhase_ == PagePhase::Crossfading) {
         pageT_ += dt;
         if (pageT_ >= pageDurationSec_) {
             pageT_ = pageDurationSec_;
             pagePhase_ = PagePhase::Single;
-
-            // Cleanup old resources immediately when crossfade completes
+            prevSnapshot_.valid = false;
             if (prevCompositeTexture_) {
                 SDL_DestroyTexture(prevCompositeTexture_);
                 prevCompositeTexture_ = nullptr;
@@ -336,55 +398,85 @@ bool ReloadableGlobalHiscores::update(float dt) {
         }
     }
 
-    // Update QR state
     if (!visible) {
+        if (wasVisible_ || currentSnapshot_.valid || prevSnapshot_.valid ||
+            !currentView_().tables.empty() || !cachedTableLayouts_.empty() ||
+            lastSelectedItem_ != nullptr || !cachedIscoredId_.empty() ||
+            !cachedIds_.empty() || !lastSeenHashes_.empty() ||
+            prevCompositeTexture_ != nullptr) {
+            currentSnapshot_.valid = false;
+            currentSnapshot_.layouts.clear();
+            currentSnapshot_.gameIds.clear();
+            currentSnapshot_.view.reset();
+            prevSnapshot_.valid = false;
+            prevSnapshot_.layouts.clear();
+            prevSnapshot_.gameIds.clear();
+            prevSnapshot_.view.reset();
+            highScoreTablePtr_.reset();
+            cachedTableLayouts_.clear();
+            currentGameIds_.clear();
+            tableMeasures0_.clear();
+            measuresValid_ = false;
+            gridBaselineValid_ = false;
+            gridPageIndex_ = 0;
+            gridTimerSec_ = 0.f;
+            pagePhase_ = PagePhase::Single;
+            pageT_ = 0.f;
+            lastSelectedItem_ = nullptr;
+            cachedIscoredId_.clear();
+            cachedIds_.clear();
+            lastSeenHashes_.clear();
+            reloadDebounceTimer_ = 0.f;
+            needsRedraw_ = true;
+            tablesNeedRedraw_ = true;
+            if (prevCompositeTexture_) {
+                SDL_DestroyTexture(prevCompositeTexture_);
+                prevCompositeTexture_ = nullptr;
+            }
+        }
         qrPhase_ = QrPhase::Hidden;
         qrT_ = 0.f;
-
-        // Clean up composites when hidden
-        if (prevCompositeTexture_) {
-            SDL_DestroyTexture(prevCompositeTexture_);
-            prevCompositeTexture_ = nullptr;
-        }
+        wasVisible_ = false;
+        return componentDone;
     }
     else {
         switch (qrPhase_) {
-            case QrPhase::Hidden:
+        case QrPhase::Hidden:
             qrPhase_ = QrPhase::WaitingDelay;
             qrT_ = 0.f;
             break;
 
-            case QrPhase::WaitingDelay:
+        case QrPhase::WaitingDelay:
             qrT_ += dt;
             if (qrT_ >= qrDelaySec_) {
                 qrPhase_ = QrPhase::FadingIn;
                 qrT_ = 0.f;
-                needsRedraw_ = true;  // Start QR rendering
+                needsRedraw_ = true;
             }
             break;
 
-            case QrPhase::FadingIn:
+        case QrPhase::FadingIn:
             qrT_ += dt;
-            needsRedraw_ = true;  // Re-render every frame for fade
+            needsRedraw_ = true;
             if (qrT_ >= qrFadeSec_) {
                 qrPhase_ = QrPhase::Visible;
                 qrT_ = qrFadeSec_;
-                needsRedraw_ = true;  // Final render at full opacity
+                needsRedraw_ = true;
             }
             break;
 
-            case QrPhase::Visible:
-            // Steady state
+        case QrPhase::Visible:
             break;
         }
     }
 
-    // --- 2. Debounce countdown ---
+    const bool becameVisible = !wasVisible_;
+    wasVisible_ = true;
+
     if (reloadDebounceTimer_ > 0.f) {
         reloadDebounceTimer_ -= dt;
     }
 
-    // --- 3. Change detection ---
     const float widthNow = baseViewInfo.Width;
     const float heightNow = baseViewInfo.Height;
     const bool geomChanged =
@@ -394,68 +486,79 @@ bool ReloadableGlobalHiscores::update(float dt) {
         (prevGeomLetterSpacing_ != baseViewInfo.LetterSpacing);
 
     Item const* selectedItem = page.getSelectedItem(displayOffset_);
-    bool dataChanged = false;
+    const auto qrRevision = GlobalHiScores::getInstance().getQrRevision();
+    bool dataChanged = qrRevision != lastSeenQrRevision_;
+    if (dataChanged) {
+        lastSeenQrRevision_ = qrRevision;
+        qrHeaderSizeCache_.clear();
+        clearQrTextureCache_();
+        invalidateSnapshotCache_();
+    }
 
-    // pointer change or scroll-triggered reload
     const bool selChange =
         (selectedItem != lastSelectedItem_) ||
         (newScrollItemSelected && getMenuScrollReload());
 
     lastSelectedItem_ = selectedItem;
 
-    // Track whether id string changed (so we re-split only when needed)
     bool idsChanged = false;
+    const uint64_t globalRev = GlobalHiScores::getInstance().getGlobalRevision();
+    const bool checkGlobalHashes = selChange || (globalRev != lastSeenGlobalRevision_);
+    lastSeenGlobalRevision_ = globalRev;
 
     if (selectedItem && !selectedItem->iscoredId.empty()) {
         if (cachedIscoredId_ != selectedItem->iscoredId) {
             cachedIds_.clear();
             Utils::listToVector(selectedItem->iscoredId, cachedIds_, ',');
             cachedIscoredId_ = selectedItem->iscoredId;
-
             lastSeenHashes_.clear();
             idsChanged = true;
         }
 
-        // If the *item* changed but the string didn't, still clear hashes so we re-check
         if (selChange && !idsChanged) {
             lastSeenHashes_.clear();
         }
 
-        // Compare content hashes
-        for (const auto& id : cachedIds_) {
-            const auto gg = GlobalHiScores::getInstance().getGameById(id);
-            if (!gg) continue;
-
-            auto it = lastSeenHashes_.find(id);
-            if (it == lastSeenHashes_.end() || it->second != gg->contentHash) {
-                dataChanged = true;
-                lastSeenHashes_[id] = gg->contentHash;
+        if (checkGlobalHashes || idsChanged) {
+            for (const auto& id : cachedIds_) {
+                const auto hash = GlobalHiScores::getInstance().getContentHash(id);
+                const auto it = lastSeenHashes_.find(id);
+                if (!hash) {
+                    if (it != lastSeenHashes_.end()) {
+                        lastSeenHashes_.erase(it);
+                        dataChanged = true;
+                    }
+                }
+                else if (it == lastSeenHashes_.end() || it->second != *hash) {
+                    dataChanged = true;
+                    lastSeenHashes_[id] = *hash;
+                }
             }
-        }
 
-        // Prune any ids that are no longer present
-        if (!lastSeenHashes_.empty()) {
-            for (auto it = lastSeenHashes_.begin(); it != lastSeenHashes_.end(); ) {
-                if (std::find(cachedIds_.begin(), cachedIds_.end(), it->first) == cachedIds_.end())
-                    it = lastSeenHashes_.erase(it);
-                else
-                    ++it;
+            if (!lastSeenHashes_.empty()) {
+                for (auto it = lastSeenHashes_.begin(); it != lastSeenHashes_.end(); ) {
+                    if (std::find(cachedIds_.begin(), cachedIds_.end(), it->first) == cachedIds_.end())
+                        it = lastSeenHashes_.erase(it);
+                    else
+                        ++it;
+                }
             }
         }
     }
     else {
-        // No selection or empty ids → clear caches so nothing lingers
-        if (!cachedIscoredId_.empty() || !cachedIds_.empty() || !lastSeenHashes_.empty()) {
+        if (!cachedIscoredId_.empty() || !cachedIds_.empty() || !lastSeenHashes_.empty() || currentSnapshot_.valid) {
             cachedIscoredId_.clear();
             cachedIds_.clear();
             lastSeenHashes_.clear();
-            dataChanged = true; // context changed to "no data"
+            dataChanged = true;
         }
     }
 
-    // --- 4. Context change (new game/selection or data update) ---
     if (selChange || dataChanged) {
-        beginContext_(selChange);  // This sets tablesNeedRedraw_ = true
+        beginContext_(selChange);
+        if (becameVisible) {
+            reloadDebounceTimer_ = 0.f;
+        }
         newItemSelected = false;
         newScrollItemSelected = false;
 
@@ -466,33 +569,29 @@ bool ReloadableGlobalHiscores::update(float dt) {
             prevGeomLetterSpacing_ = baseViewInfo.LetterSpacing;
         }
 
-        return Component::update(dt);
+        return componentDone;
     }
 
-    // --- 5. Geometry-only changes ---
     if (geomChanged) {
         prevGeomW_ = widthNow;
         prevGeomH_ = heightNow;
         prevGeomFont_ = baseViewInfo.FontSize;
         prevGeomLetterSpacing_ = baseViewInfo.LetterSpacing;
         needsRedraw_ = true;
-        tablesNeedRedraw_ = true;  // NEW: Geometry changed = re-render tables
+        tablesNeedRedraw_ = true;
+        measuresValid_ = false;
+        tableMeasures0_.clear();
         gridBaselineValid_ = false;
-        reloadDebounceTimer_ = reloadDebounceSec_;
+        reloadDebounceTimer_ = becameVisible ? 0.f : reloadDebounceSec_;
     }
 
-    // --- 6. Page rotation ---
-    // Only rotate pages (and compute baselines) once the current selection has been rendered.
-    // This avoids computing a grid baseline from a stale table set during the debounce window
-    // after a selection change.
-    if (!needsRedraw_ && reloadDebounceTimer_ <= 0.f && !highScoreTable_.tables.empty()) {
-        const int totalTables = (int)highScoreTable_.tables.size();
+    if (!needsRedraw_ && reloadDebounceTimer_ <= 0.f && !currentView_().tables.empty()) {
+        const int totalTables = (int)currentView_().tables.size();
         int pageSize = std::max(1, gridBaselineValid_ ? gridBaselineSlots_ : gridPageSize_);
 
-        // If baseline isn't computed yet, compute it here so update() and reloadTexture() agree.
         if (!gridBaselineValid_) {
             FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
-            if (font && baseViewInfo.Width > 1.f && baseViewInfo.Height > 1.f) {
+            if (font && font->getMaxHeight() > 0 && baseViewInfo.Width > 1.f && baseViewInfo.Height > 1.f) {
                 const float baseScale = baseViewInfo.FontSize / (float)font->getMaxHeight();
                 computeGridBaseline_(font, totalTables, baseViewInfo.Width, baseViewInfo.Height, baseScale);
                 pageSize = std::max(1, gridBaselineValid_ ? gridBaselineSlots_ : gridPageSize_);
@@ -506,7 +605,7 @@ bool ReloadableGlobalHiscores::update(float dt) {
             if (gridTimerSec_ >= gridRotatePeriodSec_) {
                 gridTimerSec_ = 0.f;
                 gridPageIndex_ = (gridPageIndex_ + 1) % pageCount;
-                beginPageFlip_();  // This sets tablesNeedRedraw_ = true
+                beginPageFlip_();
             }
         }
         else {
@@ -515,139 +614,47 @@ bool ReloadableGlobalHiscores::update(float dt) {
         }
     }
 
-    return Component::update(dt);
+    return componentDone;
 }
 
-// ============================================================================
-// Draw
-// ============================================================================
-
-void ReloadableGlobalHiscores::draw() {
-    Component::draw();
-    if (baseViewInfo.Alpha <= 0.0f) return;
-
-    // Rebuild texture if needed
-    if (needsRedraw_ && reloadDebounceTimer_ <= 0.f) {
-        reloadTexture();
+void ReloadableGlobalHiscores::ensureBaseMeasurements_(FontManager* font) {
+    const HighScoreView& hv = currentView_();
+    if (measuresValid_ && tableMeasures0_.size() == hv.tables.size()) return;
+    tableMeasures0_.clear();
+    if (!font || font->getMaxHeight() <= 0 || hv.tables.empty()) {
+        measuresValid_ = true;
+        return;
     }
 
-    SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-    if (!renderer || !intermediateTexture_) return;
+    const float baseScale = baseViewInfo.FontSize / (float)font->getMaxHeight();
+    const float drawableH0 = (float)font->getMaxHeight() * baseScale;
+    const float lineH0 = drawableH0 * (1.0f + baseRowPadding_);
+    const float colPad0 = baseColumnPadding_ * drawableH0;
 
-    SDL_FRect rect = {
-        baseViewInfo.XRelativeToOrigin(),
-        baseViewInfo.YRelativeToOrigin(),
-        (float)compW_,
-        (float)compH_
-    };
-
-    const float baseAlpha = baseViewInfo.Alpha;
-    const int layoutW = page.getLayoutWidthByMonitor(baseViewInfo.Monitor);
-    const int layoutH = page.getLayoutHeightByMonitor(baseViewInfo.Monitor);
-
-    // Compute alphas for page crossfade
-    float prevCompA, newCompA;
-    computeAlphas_(baseAlpha, prevCompA, newCompA);
-
-    if (pagePhase_ == PagePhase::Crossfading && prevCompositeTexture_) {
-        // Ensure crossfadeTexture_ exists at the right size
-        const int wantW = compW_;
-        const int wantH = compH_;
-        if (!crossfadeTexture_ || wantW <= 0 || wantH <= 0 ||
-            wantW != (int)std::lround(baseViewInfo.ScaledWidth()) ||
-            wantH != (int)std::lround(baseViewInfo.ScaledHeight())) {
-
-            if (crossfadeTexture_) SDL_DestroyTexture(crossfadeTexture_);
-            crossfadeTexture_ = SDL_CreateTexture(renderer,
-                SDL_PIXELFORMAT_ABGR8888,
-                SDL_TEXTUREACCESS_TARGET,
-                wantW, wantH);
-            SDL_SetTextureBlendMode(crossfadeTexture_, SDL_BLENDMODE_BLEND);
-            // Reset alpha caches upon (re)creation so first mod definitely sets
-            prevPageAlphaCache_ = 255;
-            newPageAlphaCache_ = 255;
+    tableMeasures0_.reserve(hv.tables.size());
+    for (const auto& table : hv.tables) {
+        TableMeasure0 tm;
+        const size_t nCols = table.columns.size();
+        tm.colW0.assign(nCols, 0.f);
+        float sumCols = 0.f;
+        for (size_t c = 0; c < nCols; ++c) {
+            float w = measureTextExact_(font, table.columns[c], baseScale);
+            for (size_t r = 0; r < table.rows.size() && r < static_cast<size_t>(kRowsPerPage); ++r) {
+                if (c < table.rows[r].size()) {
+                    w = std::max(w, measureTextExact_(font, table.rows[r][c], baseScale));
+                }
+            }
+            tm.colW0[c] = w;
+            sumCols += w;
         }
-
-        if (crossfadeTexture_) {
-            // Compute relative alphas once (your baseAlpha will be applied at the final renderCopyF)
-            float prevCompA, newCompA;
-            computeAlphas_(baseAlpha, prevCompA, newCompA);
-
-            const float relPrevA = (baseAlpha > 0.f) ? (prevCompA / baseAlpha) : 0.f;
-            const float relNewA = (baseAlpha > 0.f) ? (newCompA / baseAlpha) : 1.f;
-
-            const Uint8 aPrev = (Uint8)std::lround(std::clamp(relPrevA, 0.f, 1.f) * 255.f);
-            const Uint8 aNew = (Uint8)std::lround(std::clamp(relNewA, 0.f, 1.f) * 255.f);
-
-            // Common early-outs
-            if (aPrev == 0 && aNew == 0) {
-                // Nothing to draw; just skip and fall back to nothing (rare)
-                return;
-            }
-            if (aPrev == 0 && intermediateTexture_) {
-                // Only new page visible → no need to clear: overwrite fully
-                SDL_Texture* oldRT = SDL_GetRenderTarget(renderer);
-                SDL_SetRenderTarget(renderer, crossfadeTexture_);
-                setAlphaIfChanged_(intermediateTexture_, newPageAlphaCache_, aNew);
-                { SDL_RenderTexture(renderer, intermediateTexture_, nullptr, nullptr); }
-                SDL_SetRenderTarget(renderer, oldRT);
-
-                SDL::renderCopyF(crossfadeTexture_, baseAlpha, nullptr, &rect, baseViewInfo, layoutW, layoutH);
-                return;
-            }
-            if (aNew == 0 && prevCompositeTexture_) {
-                // Only prev page visible → overwrite fully
-                SDL_Texture* oldRT = SDL_GetRenderTarget(renderer);
-                SDL_SetRenderTarget(renderer, crossfadeTexture_);
-                setAlphaIfChanged_(prevCompositeTexture_, prevPageAlphaCache_, aPrev);
-                { SDL_RenderTexture(renderer, prevCompositeTexture_, nullptr, nullptr); }
-                SDL_SetRenderTarget(renderer, oldRT);
-
-                SDL::renderCopyF(crossfadeTexture_, baseAlpha, nullptr, &rect, baseViewInfo, layoutW, layoutH);
-                return;
-            }
-
-            // Both contribute → clear once, composite both layers with alpha state-change skip
-            SDL_Texture* oldRT = SDL_GetRenderTarget(renderer);
-            SDL_SetRenderTarget(renderer, crossfadeTexture_);
-
-            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-            SDL_RenderClear(renderer);
-            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-
-            setAlphaIfChanged_(prevCompositeTexture_, prevPageAlphaCache_, aPrev);
-            { SDL_RenderTexture(renderer, prevCompositeTexture_, nullptr, nullptr); }
-
-            setAlphaIfChanged_(intermediateTexture_, newPageAlphaCache_, aNew);
-            { SDL_RenderTexture(renderer, intermediateTexture_, nullptr, nullptr); }
-
-            SDL_SetRenderTarget(renderer, oldRT);
-
-            // Single render of the result
-            SDL::renderCopyF(crossfadeTexture_, baseAlpha, nullptr, &rect, baseViewInfo, layoutW, layoutH);
-            return;
-        }
+        tm.titleW0 = !table.id.empty() ? measureTextExact_(font, table.id, baseScale) : 0.f;
+        const float pads = (nCols > 1) ? colPad0 * static_cast<float>(nCols - 1) : 0.f;
+        tm.maxTableW0 = std::max(sumCols + pads, tm.titleW0);
+        tm.height0 = lineH0 * (1 + (table.id.empty() ? 0 : 1) + kRowsPerPage);
+        tableMeasures0_.push_back(std::move(tm));
     }
-
-    // === FALLBACK: Direct render (no crossfade or crossfade texture failed) ===
-
-    // Render old page composite (if crossfading)
-    if (prevCompA > 0.f && prevCompositeTexture_) {
-        SDL::renderCopyF(prevCompositeTexture_, prevCompA,
-            nullptr, &rect, baseViewInfo, layoutW, layoutH);
-    }
-
-    // Render new page composite
-    if (newCompA > 0.f) {
-        SDL::renderCopyF(intermediateTexture_, newCompA,
-            nullptr, &rect, baseViewInfo, layoutW, layoutH);
-    }
+    measuresValid_ = true;
 }
-
-// ============================================================================
-// Grid Baseline Computation
-// ============================================================================
 
 void ReloadableGlobalHiscores::computeGridBaseline_(
     FontManager* font,
@@ -663,18 +670,14 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
     gridBaselineCellH_ = 0.f;
     gridBaselineRowMin_.clear();
 
-    if (!font || highScoreTable_.tables.empty() || totalTables <= 0 || compW <= 1.f || compH <= 1.f) {
+    if (!font || font->getMaxHeight() <= 0 || currentView_().tables.empty() || totalTables <= 0 || compW <= 1.f || compH <= 1.f) {
         return;
     }
 
-    // --------------------------------------------------------------------
-    // Minimum text size policy (the knob you tune)
-    //
-    // baseScale * font->getMaxHeight() is effectively baseViewInfo.FontSize in px.
-    // We reject any grid layout where the *row-scale* (quantized-down) would
-    // make text smaller than minTextPx.
-    // --------------------------------------------------------------------
-    constexpr float kMinTextPx = 28.0f; // <--- TUNE THIS (e.g. 14..22 depending on your theme)
+    // Measure every table ONCE up front instead of inside (slots x cols) loops
+    ensureBaseMeasurements_(font);
+
+    constexpr float kMinTextPx = 28.0f;
     const float baseFontPx = baseScale * (float)font->getMaxHeight();
     float minScaleThreshold = (baseFontPx > 0.f) ? (kMinTextPx / baseFontPx) : 0.f;
     minScaleThreshold = std::clamp(minScaleThreshold, 0.f, 1.f);
@@ -684,12 +687,16 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
 
     const float spacingH = cellSpacingH_ * compW;
     const float spacingV = cellSpacingV_ * compH;
-
     auto ceilDiv = [](int a, int b) { return (a + b - 1) / b; };
-    auto quantize_down = [](float s) {
-        const float q = 64.f; // quantize to 1/64th (must match reloadTexture)
-        return std::max(0.f, std::floor(s * q) / q);
-        };
+
+    const int measureCount = std::min(maxSlots, (int)tableMeasures0_.size());
+    std::vector<float> tableAspect(measureCount, 1.0f);
+    for (int t = 0; t < measureCount; ++t) {
+        const auto& tm = tableMeasures0_[t];
+        if (tm.height0 > 0.f && tm.maxTableW0 > 0.f) {
+            tableAspect[t] = tm.maxTableW0 / tm.height0;
+        }
+    }
 
     struct Candidate {
         bool valid = false;
@@ -705,13 +712,9 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
 
     Candidate best;
 
-    // Iterate slots from most-dense to least-dense; pick the first slots count
-    // that can satisfy min text size, then choose the "best looking" columns.
     for (int slots = maxSlots; slots >= 1; --slots) {
-
         int colStart = 1;
         int colEnd = slots;
-
         if (gridColsHint_ > 0) {
             const int hinted = std::max(1, std::min(gridColsHint_, slots));
             colStart = hinted;
@@ -719,11 +722,11 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
         }
 
         Candidate bestForThisSlots;
+        const int firstPageCount = std::min(slots, totalTables);
+        std::vector<float> needScale(firstPageCount, 1.0f);
 
         for (int cols = colStart; cols <= colEnd; ++cols) {
             const int rows = ceilDiv(slots, cols);
-
-            // Compute cell geometry
             const float totalW = compW - spacingH * (cols - 1);
             const float totalH = compH - spacingV * (rows - 1);
             if (totalW <= 1.f || totalH <= 1.f) continue;
@@ -732,57 +735,13 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
             const float cellH = totalH / (float)rows;
             if (cellW <= 1.f || cellH <= 1.f) continue;
 
-            const int firstPageCount = std::min(slots, totalTables);
-
-            std::vector<float> needScale(firstPageCount, 1.0f);
-            std::vector<float> tableAspect(firstPageCount, 1.0f);
-
-            // Estimate per-table fit scale using the same basic model used in reloadTexture
-            // Use the full glyph height for fitting. Ascent alone can
-            // underestimate the rendered line box and clip the tenth row.
-            const float drawableH0 = (float)font->getMaxHeight() * baseScale;
-            const float lineH0 = drawableH0 * (1.0f + baseRowPadding_);
-            const float colPad0 = baseColumnPadding_ * drawableH0;
-
             for (int t = 0; t < firstPageCount; ++t) {
-                const auto& table = highScoreTable_.tables[t];
-
-                // Width: max per-column string width + padding between columns
-                float width0 = 0.0f;
-                for (size_t c = 0; c < table.columns.size(); ++c) {
-                    float w = font->getWidthForHeight(table.columns[c], drawableH0);
-                    for (const auto& row : table.rows) {
-                        if (c < row.size()) {
-                            w = std::max(w, font->getWidthForHeight(row[c], drawableH0));
-                        }
-                    }
-                    width0 += w;
-                    if (c + 1 < table.columns.size()) {
-                        width0 += colPad0;
-                    }
-                }
-
-                // Title can force width
-                if (!table.id.empty()) {
-                    width0 = std::max(width0, font->getWidthForHeight(table.id, drawableH0));
-                }
-
-                // Height: title (optional) + header + kRowsPerPage rows
-                float height0 = lineH0; // header
-                if (!table.id.empty()) height0 += lineH0; // title
-                height0 += lineH0 * kRowsPerPage;
-
-                // Fit scale needed
-                const float sW = (width0 > 0.f) ? (cellW / width0) : 1.0f;
-                const float sH = (height0 > 0.f) ? (cellH / height0) : 1.0f;
+                const auto& tm = tableMeasures0_[t];
+                const float sW = (tm.maxTableW0 > 0.f) ? (cellW / tm.maxTableW0) : 1.0f;
+                const float sH = (tm.height0 > 0.f) ? (cellH / tm.height0) : 1.0f;
                 needScale[t] = std::min({ 1.0f, std::max(0.f, sW), std::max(0.f, sH) });
-
-                if (height0 > 0.f && width0 > 0.f) {
-                    tableAspect[t] = width0 / height0;
-                }
             }
 
-            // Row-wise min (and quantized down) so we never exceed fit
             std::vector<float> rowMin(rows, 1.0f);
             for (int r = 0; r < rows; ++r) {
                 float s = 1.0f;
@@ -791,30 +750,24 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
                     if (i >= firstPageCount) break;
                     s = std::min(s, needScale[i]);
                 }
-                rowMin[r] = quantize_down(s);
+                rowMin[r] = quantizeDown(s);
             }
 
             const float minRowScale = *std::min_element(rowMin.begin(), rowMin.end());
+            if (minRowScale < minScaleThreshold) continue;
 
-            // Enforce minimum text size
-            if (minRowScale < minScaleThreshold) {
-                continue;
-            }
-
-            // Prefer cell aspect close to typical table aspect (avoids 1xN strip layouts)
             float avgAspect = 1.0f;
-            if (!tableAspect.empty()) {
+            if (firstPageCount > 0) {
                 float sum = 0.f;
-                for (float a : tableAspect) sum += a;
-                avgAspect = sum / (float)tableAspect.size();
+                for (int t = 0; t < firstPageCount; ++t) sum += tableAspect[t];
+                avgAspect = sum / (float)firstPageCount;
                 if (!std::isfinite(avgAspect) || avgAspect <= 0.f) avgAspect = 1.0f;
             }
 
             const float cellAspect = (cellH > 0.f) ? (cellW / cellH) : 1.0f;
             const float eps = 1e-3f;
-            const float shapeFit = -std::abs(std::log((cellAspect + eps) / (avgAspect + eps))); // closer to 0 is better
+            const float shapeFit = -std::abs(std::log((cellAspect + eps) / (avgAspect + eps)));
 
-            // Keep the best-looking layout for this slots count
             if (!bestForThisSlots.valid ||
                 (shapeFit > bestForThisSlots.shapeFit + 1e-6f) ||
                 (std::abs(shapeFit - bestForThisSlots.shapeFit) <= 1e-6f && minRowScale > bestForThisSlots.minRowScale + 1e-6f)) {
@@ -833,18 +786,14 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
 
         if (bestForThisSlots.valid) {
             best = std::move(bestForThisSlots);
-            break; // slots are descending; first valid slots count wins
+            break;
         }
     }
 
     if (!best.valid) {
-        // Fallback: at least compute something sensible for a single slot.
-        const int slots = std::min(1, totalTables);
-        const int cols = 1;
-        const int rows = 1;
-        gridBaselineSlots_ = slots;
-        gridBaselineCols_ = cols;
-        gridBaselineRows_ = rows;
+        gridBaselineSlots_ = std::min(1, totalTables);
+        gridBaselineCols_ = 1;
+        gridBaselineRows_ = 1;
         gridBaselineCellW_ = compW;
         gridBaselineCellH_ = compH;
         gridBaselineRowMin_.assign(1, 1.f);
@@ -861,216 +810,135 @@ void ReloadableGlobalHiscores::computeGridBaseline_(
     gridBaselineValid_ = true;
 }
 
-
-// ============================================================================
-// Texture Reload (Main Rendering)
-// ============================================================================
-
 void ReloadableGlobalHiscores::reloadTexture() {
-    auto renderTextOutlined = [&](FontManager* font,
-        const std::string& text, float x, float y, float finalScale) {
-        if (text.empty()) return;
-        const float targetHeight = finalScale * font->getMaxHeight();
-        const auto* mip = font->getMipLevelForHeight(targetHeight);
-        if (!mip || mip->height <= 0) return;
-        const float glyphScale = targetHeight / mip->height;
-        if (auto* engine = font->getTextEngineAtlas(mip))
-            engine->draw(text, x, std::round(y), glyphScale,
-                baseViewInfo.textColor, glyphScale < 1.f, baseViewInfo.LetterSpacing);
-    };
-
-    auto measureTextWidthExact = [&](FontManager* font, const std::string& text,
-        float scale) -> float {
-        if (!font || text.empty()) return 0.0f;
-        const float targetHeight = scale * font->getMaxHeight();
-        const auto* mip = font->getMipLevelForHeight(targetHeight);
-        if (!mip || mip->height <= 0) return 0.0f;
-        auto* engine = font->getTextEngineAtlas(mip);
-        if (!engine) return 0.0f;
-        float width = 0.0f;
-        const float glyphScale = targetHeight / mip->height;
-        return engine->measure(text, glyphScale, width, glyphScale < 1.f, baseViewInfo.LetterSpacing) ? width : 0.0f;
-    };
-
-    // --- Column alignment helper ---
-    enum class ColAlign { Left, Center, Right };
-    auto colAlignFor = [](size_t idx, size_t nCols) -> ColAlign {
-        if (nCols >= 4) {
-            if (idx == 0) return ColAlign::Left;  // rank
-            if (idx == 1) return ColAlign::Left;  // name
-            if (idx == 2) return ColAlign::Right; // score
-            if (idx == 3) return ColAlign::Right; // time
-        }
-        return ColAlign::Center;
-        };
-    auto alignX = [](float x, float colW, float textW, ColAlign a) -> float {
-        switch (a) {
-            case ColAlign::Left:   return x + 1.0f; // 1px guard
-            case ColAlign::Center: return x + (colW - textW) * 0.5f;
-            case ColAlign::Right:  return x + (colW - textW);
-        }
-        return x;
-        };
-    auto clampf = [](float v, float lo, float hi) {
-        return std::max(lo, std::min(v, hi));
-        };
-    auto quantize_down = [](float s) {
-        const float q = 64.f; // quantize to 1/64th
-        return std::max(0.f, std::floor(s * q) / q);
-        };
-
-    // Small helper: compute/snap a QR dst given a panel rect and QR size
     auto placeQrInPanel = [&](const SDL_FRect& panel, int qrW, int qrH) -> SDL_FRect {
         SDL_FRect r{};
         float x = 0.f, y = 0.f;
-
         switch (qrPlacement_) {
-            case QrPlacement::TopCentered:
+        case QrPlacement::TopCentered:
             x = panel.x + (panel.w - qrW) * 0.5f;
             y = panel.y - qrMarginPx_ - qrH;
             break;
-            case QrPlacement::BottomCenter:
+        case QrPlacement::BottomCenter:
             x = panel.x + (panel.w - qrW) * 0.5f;
             y = panel.y + panel.h + qrMarginPx_;
             break;
-            case QrPlacement::TopRight:
+        case QrPlacement::TopRight:
             x = panel.x + panel.w + qrMarginPx_;
             y = panel.y + qrMarginPx_;
             break;
-            case QrPlacement::TopLeft:
+        case QrPlacement::TopLeft:
             x = panel.x - qrMarginPx_ - qrW;
             y = panel.y + qrMarginPx_;
             break;
-            case QrPlacement::BottomRight:
+        case QrPlacement::BottomRight:
             x = panel.x + panel.w + qrMarginPx_;
             y = panel.y + panel.h - qrH - qrMarginPx_;
             break;
-            case QrPlacement::BottomLeft:
+        case QrPlacement::BottomLeft:
             x = panel.x - qrMarginPx_ - qrW;
             y = panel.y + panel.h - qrH - qrMarginPx_;
             break;
-            case QrPlacement::RightMiddle:
+        case QrPlacement::RightMiddle:
             x = panel.x + panel.w + qrMarginPx_;
             y = panel.y + (panel.h - qrH) * 0.5f;
             break;
-            case QrPlacement::LeftMiddle:
+        case QrPlacement::LeftMiddle:
             x = panel.x - qrMarginPx_ - qrW;
             y = panel.y + (panel.h - qrH) * 0.5f;
             break;
         }
-
         r.x = std::round(x);
         r.y = std::round(y);
         r.w = std::round((float)qrW);
         r.h = std::round((float)qrH);
         return r;
-        };
-
-    // --- Setup / early-outs ---
-    SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
+    };
 
     Item* selectedItem = page.getSelectedItem(displayOffset_);
-    if (!selectedItem || !renderer) {
-        highScoreTable_ = HighScoreView();
-
-        if (prevCompositeTexture_) {
-            SDL_DestroyTexture(prevCompositeTexture_);
-            prevCompositeTexture_ = nullptr;
-        }
-
+    FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+    if (!selectedItem || !font || font->getMaxHeight() <= 0) {
+        highScoreTablePtr_.reset();
+        currentSnapshot_.valid = false;
+        prevSnapshot_.valid = false;
+        cachedTableLayouts_.clear();
+        currentGameIds_.clear();
         qrPhase_ = QrPhase::Hidden;
         qrT_ = 0.f;
-
-        if (intermediateTexture_ && renderer) {
-            SDL_Texture* old = SDL_GetRenderTarget(renderer);
-            SDL_SetRenderTarget(renderer, intermediateTexture_);
-            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-            SDL_RenderClear(renderer);
-            SDL_SetRenderTarget(renderer, old);
-        }
-
+        tablesNeedRedraw_ = false;
         needsRedraw_ = false;
         return;
     }
 
-    highScoreTable_ = GlobalHiScores::getInstance().getTable({ selectedItem->iscoredId, selectedItem->iscoredType });
-    if (highScoreTable_.tables.empty()) {
-        if (prevCompositeTexture_) {
-            SDL_DestroyTexture(prevCompositeTexture_);
-            prevCompositeTexture_ = nullptr;
-        }
+    const uint64_t globalRev = GlobalHiScores::getInstance().getGlobalRevision();
+    char snapKeyBuf[160];
+    std::snprintf(snapKeyBuf, sizeof(snapKeyBuf), "|%llu|%d|%d|%d|%.2f|%.3f|%p|%llu",
+        static_cast<unsigned long long>(globalRev),
+        gridPageIndex_,
+        static_cast<int>(std::lround(baseViewInfo.Width * 10.f)),
+        static_cast<int>(std::lround(baseViewInfo.Height * 10.f)),
+        baseViewInfo.FontSize,
+        baseViewInfo.LetterSpacing,
+        static_cast<const void*>(font),
+        static_cast<unsigned long long>(font->getResourceGeneration()));
+    const std::string snapCacheKey = selectedItem->iscoredId + "|" + selectedItem->iscoredType + snapKeyBuf;
 
+    if (tablesNeedRedraw_) {
+        auto cacheIt = snapshotCacheIndex_.find(snapCacheKey);
+        if (cacheIt != snapshotCacheIndex_.end()) {
+            snapshotCacheLru_.splice(snapshotCacheLru_.end(), snapshotCacheLru_, cacheIt->second);
+            const SnapshotCacheEntry& entry = *cacheIt->second;
+            currentSnapshot_ = entry.snapshot;
+            highScoreTablePtr_ = currentSnapshot_.view;
+            cachedTableLayouts_ = currentSnapshot_.layouts;
+            currentGameIds_ = currentSnapshot_.gameIds;
+            gridBaselineValid_ = entry.gridBaselineValid;
+            gridBaselineSlots_ = entry.gridBaselineSlots;
+            gridBaselineCols_ = entry.gridBaselineCols;
+            gridBaselineRows_ = entry.gridBaselineRows;
+            gridBaselineCellW_ = entry.gridBaselineCellW;
+            gridBaselineCellH_ = entry.gridBaselineCellH;
+            gridBaselineRowMin_ = entry.gridBaselineRowMin;
+            compW_ = (int)std::lround(baseViewInfo.ScaledWidth());
+            compH_ = (int)std::lround(baseViewInfo.ScaledHeight());
+            tablesNeedRedraw_ = false;
+            needsRedraw_ = false;
+            return;
+        }
+    }
+
+    if (currentView_().tables.empty() || tablesNeedRedraw_) {
+        highScoreTablePtr_ = std::make_shared<const HighScoreView>(
+            GlobalHiScores::getInstance().getTable({ selectedItem->iscoredId, selectedItem->iscoredType }));
+        measuresValid_ = false;
+        tableMeasures0_.clear();
+    }
+
+    const HighScoreView& hv = currentView_();
+    if (hv.tables.empty()) {
+        currentSnapshot_.valid = false;
+        prevSnapshot_.valid = false;
+        cachedTableLayouts_.clear();
+        currentGameIds_.clear();
         qrPhase_ = QrPhase::Hidden;
         qrT_ = 0.f;
-
-        if (intermediateTexture_) {
-            SDL_Texture* old = SDL_GetRenderTarget(renderer);
-            SDL_SetRenderTarget(renderer, intermediateTexture_);
-            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-            SDL_RenderClear(renderer);
-            SDL_SetRenderTarget(renderer, old);
-        }
-
+        tablesNeedRedraw_ = false;
         needsRedraw_ = false;
         return;
     }
 
-    const int totalTables = (int)highScoreTable_.tables.size();
+    const int totalTables = (int)hv.tables.size();
     const float compW = baseViewInfo.Width;
     const float compH = baseViewInfo.Height;
-
-    FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
-    if (!font) {
-        needsRedraw_ = true;
-        return;
-    }
-
-    // --- Base metrics ---
     const float baseScale = baseViewInfo.FontSize / (float)font->getMaxHeight();
-
-    // Keep the fit model identical to the rendered geometry: title, header,
-    // and ten data rows each consume a full glyph-height line box.
     const float drawableH0 = (float)font->getMaxHeight() * baseScale;
     const float lineH0 = drawableH0 * (1.0f + baseRowPadding_);
     const float colPad0 = baseColumnPadding_ * drawableH0;
-
     constexpr float kPanelGuardPx = 1.0f;
 
-    // Composite (render target) size
-    const int compositeW = (int)std::lround(baseViewInfo.ScaledWidth());
-    const int compositeH = (int)std::lround(baseViewInfo.ScaledHeight());
+    compW_ = (int)std::lround(baseViewInfo.ScaledWidth());
+    compH_ = (int)std::lround(baseViewInfo.ScaledHeight());
 
-    // Create/resize the intermediate composite (set blend ONCE at creation)
-    if (!intermediateTexture_ || compW_ != compositeW || compH_ != compositeH) {
-        if (intermediateTexture_) SDL_DestroyTexture(intermediateTexture_);
-        intermediateTexture_ = SDL_CreateTexture(renderer,
-            SDL_PIXELFORMAT_ABGR8888,
-            SDL_TEXTUREACCESS_TARGET,
-            compositeW, compositeH);
-        if (!intermediateTexture_) { needsRedraw_ = true; return; }
-        SDL_SetTextureBlendMode(intermediateTexture_, SDL_BLENDMODE_BLEND);
-        compW_ = compositeW;
-        compH_ = compositeH;
-
-        // Resized → we’ll need fresh layout + QR dsts
-        tablesNeedRedraw_ = true;
-        for (auto& L : cachedTableLayouts_) L.qrDstDirty = true;
-    }
-
-    // Snapshot previous page if we’re entering a crossfade
-    if (pagePhase_ == PagePhase::SnapshotPending) {
-        snapshotPrevPage_(renderer, compositeW, compositeH);
-    }
-    else if (pagePhase_ == PagePhase::Single) {
-        if (prevCompositeTexture_) {
-            SDL_DestroyTexture(prevCompositeTexture_);
-            prevCompositeTexture_ = nullptr;
-        }
-    }
-
-    // Compute grid baseline if needed
     if (!gridBaselineValid_) {
         computeGridBaseline_(font, totalTables, compW, compH, baseScale);
     }
@@ -1080,234 +948,107 @@ void ReloadableGlobalHiscores::reloadTexture() {
     const float cellH = gridBaselineCellH_;
     const float spacingH = cellSpacingH_ * compW;
     const float spacingV = cellSpacingV_ * compH;
-
     const int pageSize = std::max(1, gridBaselineValid_ ? gridBaselineSlots_ : gridPageSize_);
 
-    const auto [startIdx, Nvisible] =
-        computeVisibleRange(totalTables, gridPageIndex_, pageSize);
+    const auto [startIdx, Nvisible] = computeVisibleRange(totalTables, gridPageIndex_, pageSize);
     if (Nvisible <= 0) {
         needsRedraw_ = true;
         return;
     }
 
-    // --- Resolve the list of QR IDs for the selected game ---
     std::vector<std::string> gameIds;
     if (!selectedItem->iscoredId.empty()) {
         Utils::listToVector(selectedItem->iscoredId, gameIds, ',');
     }
+    currentGameIds_ = gameIds;
 
-    // Check QR cache validity by IDs
-    bool qrCacheValid = (cachedQrGameIds_.size() == gameIds.size());
-    if (qrCacheValid) {
-        for (size_t i = 0; i < gameIds.size(); ++i) {
-            if (i >= cachedQrGameIds_.size() || cachedQrGameIds_[i] != gameIds[i]) {
-                qrCacheValid = false; break;
-            }
-        }
-    }
-
-    // (Re)load QR textures only if IDs changed
-    if (!qrCacheValid) {
-        for (SDL_Texture* tex : cachedQrTextures_) if (tex) SDL_DestroyTexture(tex);
-        cachedQrTextures_.clear();
-        cachedQrSizes_.clear();
-        cachedQrGameIds_.clear();
-
-        cachedQrTextures_.resize(gameIds.size(), nullptr);
-        cachedQrSizes_.resize(gameIds.size(), { 0,0 });
-
-        for (size_t i = 0; i < gameIds.size(); ++i) {
-            if (gameIds[i].empty()) continue;
-            const std::string path = Configuration::absolutePath + "/iScored/qr/" + gameIds[i] + ".png";
-            if (SDL_Surface* surf = IMG_Load(path.c_str())) {
-                if (SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer, surf)) {
-                    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
-                    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND); // set once
-                    cachedQrTextures_[i] = tex;
-                    cachedQrSizes_[i] = { surf->w, surf->h };
-                }
-                SDL_DestroySurface(surf);
-            }
-        }
-
-        cachedQrGameIds_ = gameIds;
-        // IDs changed → sizes likely changed somewhere; mark all dirty
-        for (auto& L : cachedTableLayouts_) L.qrDstDirty = true;
-    }
-
-    // Map cached QR textures/sizes to the visible range
-    std::vector<SDL_Texture*> qrTextures(Nvisible, nullptr);
-    std::vector<std::pair<int, int>> qrSizes(Nvisible, { 0,0 });
+    // QR sizes via 24-byte header cache ONLY — zero PNG decompression during scroll!
+    std::vector<std::pair<int, int>> qrSizes(Nvisible, { 0, 0 });
     for (int t = 0; t < Nvisible; ++t) {
         const int gi = startIdx + t;
-        if (gi < (int)cachedQrTextures_.size()) {
-            qrTextures[t] = cachedQrTextures_[gi];
-            qrSizes[t] = cachedQrSizes_[gi];
+        if (gi < (int)gameIds.size()) {
+            qrSizes[t] = getQrSizeCached_(gameIds[gi]);
         }
     }
 
-    // Compute QR “reserve” margins (affects table panel layout)
-    struct Margins { float L = 0, R = 0, T = 0, B = 0; };
-    std::vector<Margins> qrReserve(Nvisible);
-    const bool reserveVerticalForCorners = false;
-    const bool reserveHorizontalForSides = true;
-    for (int t = 0; t < Nvisible; ++t) {
-        const auto& [qrW, qrH] = qrSizes[t];
-        if (qrW == 0 || qrH == 0) continue;
-        auto& m = qrReserve[t];
-        switch (qrPlacement_) {
-            case QrPlacement::TopCentered:    m.T = (float)qrMarginPx_ + (float)qrH;
-                break;
-            case QrPlacement::BottomCenter:   m.B = (float)qrMarginPx_ + (float)qrH;
-                break;
-            case QrPlacement::LeftMiddle:     if (reserveHorizontalForSides) m.L = (float)qrMarginPx_ + (float)qrW;
-                break;
-            case QrPlacement::RightMiddle:    if (reserveHorizontalForSides) m.R = (float)qrMarginPx_ + (float)qrW;
-                break;
-            case QrPlacement::TopLeft:
-            if (reserveHorizontalForSides) m.L = (float)qrMarginPx_ + (float)qrW;
-            if (reserveVerticalForCorners) m.T = (float)qrMarginPx_ + (float)qrH;
-                break;
-            case QrPlacement::TopRight:
-            if (reserveHorizontalForSides) m.R = (float)qrMarginPx_ + (float)qrW;
-            if (reserveVerticalForCorners) m.T = (float)qrMarginPx_ + (float)qrH;
-                break;
-            case QrPlacement::BottomLeft:
-            if (reserveHorizontalForSides) m.L = (float)qrMarginPx_ + (float)qrW;
-            if (reserveVerticalForCorners) m.B = (float)qrMarginPx_ + (float)qrH;
-                break;
-            case QrPlacement::BottomRight:
-            if (reserveHorizontalForSides) m.R = (float)qrMarginPx_ + (float)qrW;
-            if (reserveVerticalForCorners) m.B = (float)qrMarginPx_ + (float)qrH;
-                break;
-        }
-    }
-    std::vector<float> qrExtraW(Nvisible, 0.f), qrExtraH(Nvisible, 0.f);
-    for (int t = 0; t < Nvisible; ++t) {
-        qrExtraW[t] = qrReserve[t].L + qrReserve[t].R;
-        qrExtraH[t] = qrReserve[t].T + qrReserve[t].B;
-    }
-
-    // Shared column layout (measure exact widths at baseScale)
-    //
-    // IMPORTANT:
-    // We intentionally compute shared column widths across *all* tables for the
-    // current game (not just the visible page). Otherwise, the widest title/value
-    // might be on page 0, causing page 0 to scale down (leaving vertical slack),
-    // while page 1 scales up (appearing to "fix itself" when the page flips).
-    // This keeps the layout stable across page rotation.
-    size_t maxCols = 0;
-    for (int gi = 0; gi < totalTables; ++gi)
-        maxCols = std::max(maxCols, highScoreTable_.tables[gi].columns.size());
-    if (maxCols == 0) { needsRedraw_ = true; return; }
-
-    std::vector<float> maxColW0(maxCols, 0.f);
-    float maxTitleW0 = 0.f;
-    float height0Max = 0.f; // use worst-case height so scale doesn't vary per-page
-
-    for (int gi = 0; gi < totalTables; ++gi) {
-        const auto& table = highScoreTable_.tables[gi];
-
-        for (size_t c = 0; c < maxCols; ++c) {
-            float w = 0.f;
-            if (c < table.columns.size()) {
-                w = measureTextWidthExact(font, table.columns[c], baseScale);
-                for (const auto& row : table.rows) {
-                    if (c < row.size())
-                        w = std::max(w, measureTextWidthExact(font, row[c], baseScale));
-                }
-            }
-            maxColW0[c] = std::max(maxColW0[c], w);
-        }
-
-        if (!table.id.empty())
-            maxTitleW0 = std::max(maxTitleW0, measureTextWidthExact(font, table.id, baseScale));
-
-        float h = lineH0;              // header
-        if (!table.id.empty()) h += lineH0;  // title
-        h += lineH0 * kRowsPerPage;    // rows
-        height0Max = std::max(height0Max, h);
-    }
-
-    // Per-table heights for the visible set (used for panel sizing). We still
-    // keep a max for fit-scale stability.
-    std::vector<float> height0(Nvisible, std::max(height0Max, lineH0 * (1 + kRowsPerPage)));
-    for (int t = 0; t < Nvisible; ++t) {
-        const auto& table = highScoreTable_.tables[startIdx + t];
-        float h = lineH0;
-        if (!table.id.empty()) h += lineH0;
-        h += lineH0 * kRowsPerPage;
-        height0[t] = h;
-    }
-
-    // Build exact shared width @ baseScale (columns + pads + guard)
-    float sumCols0 = 0.f;
-    for (float w : maxColW0) sumCols0 += w;
-
-    float sharedPad0 = colPad0;
-    float sharedW0_exact = sumCols0 + (float)(std::max<size_t>(1, maxCols) - 1) * sharedPad0;
-
-    if (sharedW0_exact < maxTitleW0) {
-        const int gaps = (int)std::max<size_t>(1, maxCols - 1);
-        const float grow0 = maxTitleW0 - sharedW0_exact;
-        sharedPad0 += grow0 / (float)gaps;
-        sharedW0_exact = maxTitleW0;
-    }
-    sharedW0_exact += 2.0f * kPanelGuardPx;
-
-    // Fit per slot (width/height)
-    std::vector<float> needScale(Nvisible, 1.f);
-    constexpr float fitEps = 0.5f;
-    for (int t = 0; t < Nvisible; ++t) {
-        const float availW = std::max(0.0f, cellW - qrExtraW[t] - fitEps);
-        const float availH = std::max(0.0f, cellH - qrExtraH[t] - fitEps);
-
-        float sW = sharedW0_exact > 0 ? (availW / sharedW0_exact) : 1.0f;
-        // Use worst-case height for fitting so scale doesn't change per-page
-        const float h0 = std::max(height0Max, height0[t]);
-        float sH = h0 > 0 ? (availH / h0) : 1.0f;
-        needScale[t] = std::min(std::min(1.0f, std::max(0.0f, sW)),
-            std::min(1.0f, std::max(0.0f, sH)));
-    }
-
-    // Row-wise min, quantized down so we never exceed fit
-    std::vector<float> rowScale(rows, 1.f);
-    for (int r = 0; r < rows; ++r) {
-        float s = 1.f;
-        for (int c = 0; c < cols; ++c) {
-            const int i = r * cols + c;
-            if (i >= Nvisible) break;
-            s = std::min(s, needScale[i]);
-        }
-        rowScale[r] = quantize_down(s);
-    }
-
-    // ========================================================================
-    // STAGE 1: Render tables → tableTexture_ (ONLY when tables change)
-    // ========================================================================
     if (tablesNeedRedraw_) {
-        cachedTableLayouts_.assign(Nvisible, TableLayout{}); // reset & size exactly
+        ensureBaseMeasurements_(font);
 
-        if (!tableTexture_ || compW_ != compositeW || compH_ != compositeH) {
-            if (tableTexture_) SDL_DestroyTexture(tableTexture_);
-            tableTexture_ = SDL_CreateTexture(renderer,
-                SDL_PIXELFORMAT_ABGR8888,
-                SDL_TEXTUREACCESS_TARGET,
-                compositeW, compositeH);
-            if (!tableTexture_) { needsRedraw_ = true; return; }
-            SDL_SetTextureBlendMode(tableTexture_, SDL_BLENDMODE_BLEND);
+        struct Margins { float L = 0, R = 0, T = 0, B = 0; };
+        std::vector<Margins> qrReserve(Nvisible);
+        for (int t = 0; t < Nvisible; ++t) {
+            const auto& [qrW, qrH] = qrSizes[t];
+            if (qrW == 0 || qrH == 0) continue;
+            auto& m = qrReserve[t];
+            switch (qrPlacement_) {
+            case QrPlacement::TopCentered:  m.T = (float)qrMarginPx_ + (float)qrH; break;
+            case QrPlacement::BottomCenter: m.B = (float)qrMarginPx_ + (float)qrH; break;
+            case QrPlacement::LeftMiddle:
+            case QrPlacement::TopLeft:
+            case QrPlacement::BottomLeft:   m.L = (float)qrMarginPx_ + (float)qrW; break;
+            case QrPlacement::RightMiddle:
+            case QrPlacement::TopRight:
+            case QrPlacement::BottomRight:  m.R = (float)qrMarginPx_ + (float)qrW; break;
+            }
         }
 
-        SDL_Texture* old = SDL_GetRenderTarget(renderer);
-        SDL_SetRenderTarget(renderer, tableTexture_);
-        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-        SDL_RenderClear(renderer);
+        size_t maxCols = 0;
+        for (int gi = 0; gi < totalTables; ++gi) {
+            maxCols = std::max(maxCols, hv.tables[gi].columns.size());
+        }
+        if (maxCols == 0) { needsRedraw_ = true; return; }
 
+        std::vector<float> maxColW0(maxCols, 0.f);
+        float maxTitleW0 = 0.f;
+        float height0Max = 0.f;
+        for (int gi = 0; gi < totalTables; ++gi) {
+            const auto& tm = tableMeasures0_[gi];
+            for (size_t c = 0; c < tm.colW0.size(); ++c) {
+                maxColW0[c] = std::max(maxColW0[c], tm.colW0[c]);
+            }
+            maxTitleW0 = std::max(maxTitleW0, tm.titleW0);
+            height0Max = std::max(height0Max, tm.height0);
+        }
+
+        float sumCols0 = 0.f;
+        for (float w : maxColW0) sumCols0 += w;
+        float sharedPad0 = colPad0;
+        float sharedW0_exact = sumCols0 + (float)(std::max<size_t>(1, maxCols) - 1) * sharedPad0;
+        if (sharedW0_exact < maxTitleW0) {
+            const int gaps = (int)std::max<size_t>(1, maxCols - 1);
+            const float grow0 = maxTitleW0 - sharedW0_exact;
+            sharedPad0 += grow0 / (float)gaps;
+            sharedW0_exact = maxTitleW0;
+        }
+        sharedW0_exact += 2.0f * kPanelGuardPx;
+
+        std::vector<float> needScale(Nvisible, 1.f);
+        constexpr float fitEps = 0.5f;
+        for (int t = 0; t < Nvisible; ++t) {
+            const float availW = std::max(0.0f, cellW - (qrReserve[t].L + qrReserve[t].R) - fitEps);
+            const float availH = std::max(0.0f, cellH - (qrReserve[t].T + qrReserve[t].B) - fitEps);
+            const float sW = sharedW0_exact > 0 ? (availW / sharedW0_exact) : 1.0f;
+            const float h0 = std::max(height0Max, tableMeasures0_[startIdx + t].height0);
+            const float sH = h0 > 0 ? (availH / h0) : 1.0f;
+            needScale[t] = std::min(std::min(1.0f, std::max(0.0f, sW)),
+                std::min(1.0f, std::max(0.0f, sH)));
+        }
+
+        std::vector<float> rowScale(rows, 1.f);
+        for (int r = 0; r < rows; ++r) {
+            float s = 1.f;
+            for (int c = 0; c < cols; ++c) {
+                const int i = r * cols + c;
+                if (i >= Nvisible) break;
+                s = std::min(s, needScale[i]);
+            }
+            rowScale[r] = quantizeDown(s);
+        }
+
+        cachedTableLayouts_.assign(Nvisible, TableLayout{});
         for (int t = 0; t < Nvisible; ++t) {
             const int gi = startIdx + t;
-            const auto& table = highScoreTable_.tables[gi];
-
+            const auto& table = hv.tables[gi];
             const int slotCol = (t % cols);
             const int slotRow = (t / cols);
 
@@ -1321,182 +1062,471 @@ void ReloadableGlobalHiscores::reloadTexture() {
             const float lineH = drawableH * (1.0f + baseRowPadding_);
             const float colPad = sharedPad0 * ratio;
 
-            // Per-column widths at finalScale (exact)
-            std::vector<float> colW(maxCols, 0.f);
+            TableLayout& L = cachedTableLayouts_[t];
+            L.tableIndex = gi;
+            L.finalScale = finalScale;
+            L.ratio = ratio;
+            L.lineH = lineH;
+            L.colPad = colPad;
+            L.maxCols = maxCols;
+            L.colW.assign(maxCols, 0.f);
+
             float totalWCols = 0.f;
             for (size_t c = 0; c < maxCols; ++c) {
-                colW[c] = maxColW0[c] * ratio;
-                totalWCols += colW[c];
+                L.colW[c] = maxColW0[c] * ratio;
+                totalWCols += L.colW[c];
                 if (c + 1 < maxCols) totalWCols += colPad;
             }
             totalWCols += 2.0f * kPanelGuardPx;
 
-            // Heights
-            const float titleH = table.id.empty() ? 0.f : lineH;
-            const float headerH = lineH;
-            const float dataH = lineH * kRowsPerPage;
-            const float panelH = titleH + headerH + dataH;
-            const float panelW = totalWCols;
+            L.titleH = table.id.empty() ? 0.f : lineH;
+            L.headerH = lineH;
+            L.dataH = lineH * kRowsPerPage;
+            L.panelH = L.titleH + L.headerH + L.dataH;
+            L.panelW = totalWCols;
 
-            // QR margins (same as in fit)
             const int extraL = (int)std::lround(qrReserve[t].L);
             const int extraR = (int)std::lround(qrReserve[t].R);
             const int extraT = (int)std::lround(qrReserve[t].T);
             const int extraB = (int)std::lround(qrReserve[t].B);
 
-            // Anchor inside cell
-            float anchorW = panelW + (float)(extraL + extraR);
-            float anchorH = panelH + (float)(extraT + extraB);
-
+            const float anchorW = L.panelW + (float)(extraL + extraR);
+            const float anchorH = L.panelH + (float)(extraT + extraB);
             float anchorX = xCell + (cellW - anchorW) * 0.5f;
-            // Center vertically too. If scale is width-limited, this prevents the
-            // table from looking "stuck to the top" with a big empty area below.
             float anchorY = yCell + (cellH - anchorH) * 0.5f;
             anchorX = std::round(clampf(anchorX, xCell, xCell + cellW - anchorW));
             anchorY = std::round(clampf(anchorY, yCell, yCell + cellH - anchorH));
 
-            // Text origin
-            float drawX0 = anchorX + (float)extraL + kPanelGuardPx;
-            float y = anchorY + (float)extraT;
-
-            // Store panel in cache (and mark QR dst dirty because panel changed)
-            auto& layout = cachedTableLayouts_[t];
-            layout.panelRect = {
-                drawX0 - kPanelGuardPx,
+            L.anchorX = anchorX;
+            L.anchorY = anchorY;
+            L.drawX0 = anchorX + (float)extraL + kPanelGuardPx;
+            L.panelRect = {
+                L.drawX0 - kPanelGuardPx,
                 anchorY + (float)extraT,
-                panelW,
-                panelH
+                L.panelW,
+                L.panelH
             };
-            layout.qrDstDirty = true; // panel changed → must re-place QR
 
-            // ---- Title ----
-            if (!table.id.empty()) {
-                float w = measureTextWidthExact(font, table.id, finalScale);
-                float x = std::round((totalWCols - w) * 0.5f);
-                renderTextOutlined(font, table.id, drawX0 + x, y, finalScale);
-                y += lineH;
+            // Pre-measure cell/header/title widths at finalScale ONCE
+            L.titleWidth = !table.id.empty() ? measureTextExact_(font, table.id, finalScale) : 0.f;
+            L.headerWidths.assign(maxCols, 0.f);
+            for (size_t c = 0; c < maxCols; ++c) {
+                if (c < table.columns.size() && !table.columns[c].empty()) {
+                    L.headerWidths[c] = measureTextExact_(font, table.columns[c], finalScale);
+                }
             }
-
-            // ---- Headers ----
-            {
-                float x = 0.f;
-                for (size_t c = 0; c < maxCols; ++c) {
-                    if (c < table.columns.size()) {
-                        const std::string& header = table.columns[c];
-                        float hw = measureTextWidthExact(font, header, finalScale);
-                        float xAligned = std::round(drawX0 + x + (colW[c] - hw) * 0.5f);
-                        renderTextOutlined(font, header, xAligned, y, finalScale);
+            L.cellWidths.assign(kRowsPerPage * maxCols, 0.f);
+            for (int r = 0; r < kRowsPerPage && r < (int)table.rows.size(); ++r) {
+                const auto& row = table.rows[r];
+                for (size_t c = 0; c < maxCols && c < row.size(); ++c) {
+                    if (!row[c].empty()) {
+                        L.cellWidths[static_cast<size_t>(r) * maxCols + c] =
+                            measureTextExact_(font, row[c], finalScale);
                     }
-                    x += colW[c];
-                    if (c + 1 < maxCols) x += colPad;
                 }
-                y += lineH;
             }
 
-            // ---- Rows ----
-            for (int r = 0; r < kRowsPerPage; ++r) {
-                float x = 0.f;
-                const auto* rowV = (r < (int)table.rows.size()) ? &table.rows[r] : nullptr;
-                for (size_t c = 0; c < maxCols; ++c) {
-                    std::string cell;
-                    if (rowV && c < rowV->size()) cell = (*rowV)[c];
-                    const float tw = measureTextWidthExact(font, cell, finalScale);
-                    const bool ph = (r < (int)table.isPlaceholder.size() &&
-                        c < table.isPlaceholder[r].size())
-                        ? table.isPlaceholder[r][c] : false;
-                    const ColAlign a = ph ? ColAlign::Center : colAlignFor(c, maxCols);
-                    const float xAligned = alignX(drawX0 + x, colW[c], tw, a);
-                    if (!cell.empty())
-                        renderTextOutlined(font, cell, std::round(xAligned), y, finalScale);
-                    x += colW[c];
-                    if (c + 1 < maxCols) x += colPad;
-                }
-                y += lineH;
-            }
-        }
-
-        SDL_SetRenderTarget(renderer, old);
-        tablesNeedRedraw_ = false;
-        needsRedraw_ = true;
-    }
-
-    // ========================================================================
-    // STAGE 1.5: Update per-table QR meta + recompute cached dst if dirty
-    // ========================================================================
-    // Ensure layout cache sized
-    if ((int)cachedTableLayouts_.size() < Nvisible)
-        cachedTableLayouts_.resize(Nvisible);
-
-    for (int t = 0; t < Nvisible; ++t) {
-        auto& L = cachedTableLayouts_[t];
-        SDL_Texture* tex = qrTextures[t];
-        int qW = qrSizes[t].first, qH = qrSizes[t].second;
-
-        // Trust actual texture size if present
-        if (tex && (qW == 0 || qH == 0)) {
-            qW = tex->w; qH = tex->h;
-            qrSizes[t] = { qW, qH };
-        }
-
-        const bool had = L.qrHave;
-        L.qrHave = (tex != nullptr && qW > 0 && qH > 0);
-        if (L.qrHave) {
-            if (!had || L.qrSrcW != qW || L.qrSrcH != qH) {
-                L.qrSrcW = qW; L.qrSrcH = qH;
-                L.qrDstDirty = true; // size change → re-place
-            }
-            if (L.qrDstDirty) {
+            L.qrSrcW = qrSizes[t].first;
+            L.qrSrcH = qrSizes[t].second;
+            L.qrHave = (L.qrSrcW > 0 && L.qrSrcH > 0);
+            if (L.qrHave) {
                 L.qrDst = placeQrInPanel(L.panelRect, L.qrSrcW, L.qrSrcH);
-                L.qrDstDirty = false;
             }
+            L.qrDstDirty = false;
         }
-        else {
-            L.qrSrcW = L.qrSrcH = 0;
+
+        currentSnapshot_.view = highScoreTablePtr_;
+        currentSnapshot_.layouts = cachedTableLayouts_;
+        currentSnapshot_.gameIds = gameIds;
+        currentSnapshot_.startIdx = startIdx;
+        currentSnapshot_.visibleCount = Nvisible;
+        currentSnapshot_.valid = true;
+        currentSnapshot_.geom = std::make_shared<SnapshotGeomCache>();
+        tablesNeedRedraw_ = false;
+
+        if (!snapCacheKey.empty()) {
+            if (snapshotCacheLru_.size() >= kMaxSnapshotCache) {
+                snapshotCacheIndex_.erase(snapshotCacheLru_.front().key);
+                snapshotCacheLru_.pop_front();
+            }
+            SnapshotCacheEntry entry;
+            entry.key = snapCacheKey;
+            entry.snapshot = currentSnapshot_;
+            entry.gridBaselineValid = gridBaselineValid_;
+            entry.gridBaselineSlots = gridBaselineSlots_;
+            entry.gridBaselineCols = gridBaselineCols_;
+            entry.gridBaselineRows = gridBaselineRows_;
+            entry.gridBaselineCellW = gridBaselineCellW_;
+            entry.gridBaselineCellH = gridBaselineCellH_;
+            entry.gridBaselineRowMin = gridBaselineRowMin_;
+            auto it = snapshotCacheIndex_.find(snapCacheKey);
+            if (it != snapshotCacheIndex_.end()) {
+                *it->second = std::move(entry);
+                snapshotCacheLru_.splice(snapshotCacheLru_.end(), snapshotCacheLru_, it->second);
+            } else {
+                snapshotCacheLru_.push_back(std::move(entry));
+                snapshotCacheIndex_[snapCacheKey] = std::prev(snapshotCacheLru_.end());
+            }
         }
     }
 
-    // ========================================================================
-    // STAGE 2: Composite tables + cached QR dsts → intermediateTexture_
-    // ========================================================================
-    if (!intermediateTexture_) { needsRedraw_ = true; return; }
+    needsRedraw_ = false;
+}
 
+bool ReloadableGlobalHiscores::drawSnapshotBatched_(SDL_Renderer* renderer, FontManager* font,
+    const PageSnapshot& snap, float originX, float originY,
+    float pageAlpha, float qrAlphaF, bool drawQrs,
+    int layoutW, int layoutH) {
+    if (!snap.valid || pageAlpha <= 0.0f || !renderer || !font || font->getMaxHeight() <= 0) return true;
+
+    if (!snap.geom) snap.geom = std::make_shared<SnapshotGeomCache>();
+    SnapshotGeomCache& geom = *snap.geom;
+
+    const int monitor = baseViewInfo.Monitor;
+    const int rot = SDL::getRotation(monitor);
+    const bool mirror = SDL::isMirrorEnabled(monitor);
+    const uint32_t textColorRgba =
+        (static_cast<uint32_t>(baseViewInfo.textColor.r) << 24) |
+        (static_cast<uint32_t>(baseViewInfo.textColor.g) << 16) |
+        (static_cast<uint32_t>(baseViewInfo.textColor.b) << 8) |
+        static_cast<uint32_t>(baseViewInfo.textColor.a);
+    const uint64_t fontGen = font->getResourceGeneration();
+    const uint64_t atlasGen = computeSnapshotAtlasGen_(font, snap);
+
+    const bool cacheHit = geom.valid &&
+        geom.originX == originX &&
+        geom.originY == originY &&
+        geom.layoutW == layoutW &&
+        geom.layoutH == layoutH &&
+        geom.monitor == monitor &&
+        geom.rot == rot &&
+        geom.mirror == mirror &&
+        geom.containerX == baseViewInfo.ContainerX &&
+        geom.containerY == baseViewInfo.ContainerY &&
+        geom.containerW == baseViewInfo.ContainerWidth &&
+        geom.containerH == baseViewInfo.ContainerHeight &&
+        geom.textColorRgba == textColorRgba &&
+        geom.letterSpacing == baseViewInfo.LetterSpacing &&
+        geom.font == font &&
+        geom.fontGen == fontGen &&
+        geom.atlasGen == atlasGen;
+
+    if (!cacheHit) {
+        ViewInfo textView = baseViewInfo;
+        textView.Alpha = 1.0f;
+        textView.ImageWidth = 0.0f;
+        textView.ImageHeight = 0.0f;
+
+        uint64_t builtAtlasGen = atlasGen;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            geom.outline.clear();
+            geom.fill.clear();
+            GeometryBatch outlineBatch(&geom.outline);
+            GeometryBatch fillBatch(&geom.fill);
+
+            const HighScoreView& snapHv = snap.view ? *snap.view : emptyGlobalHighScoreView();
+            for (int t = 0; t < snap.visibleCount && t < (int)snap.layouts.size(); ++t) {
+                const auto& L = snap.layouts[t];
+                if (L.tableIndex < 0 || L.tableIndex >= (int)snapHv.tables.size()) continue;
+                const auto& table = snapHv.tables[L.tableIndex];
+
+                const float targetHeight = L.finalScale * font->getMaxHeight();
+                const auto* mip = font->getMipLevelForHeight(targetHeight);
+                if (!mip || mip->height <= 0) continue;
+                auto* engine = font->getTextEngineAtlas(mip);
+                if (!engine) continue;
+                const float glyphScale = targetHeight / mip->height;
+
+                const float drawX0 = originX + L.drawX0;
+                float y = originY + L.panelRect.y;
+
+                if (!table.id.empty()) {
+                    const float x = std::round((L.panelW - L.titleWidth) * 0.5f);
+                    if (!engine->appendTransformed(outlineBatch, fillBatch, table.id,
+                        drawX0 + x, std::round(y), glyphScale,
+                        baseViewInfo.textColor, textView, layoutW, layoutH,
+                        nullptr, glyphScale < 1.f)) return false;
+                    y += L.lineH;
+                }
+
+                {
+                    float x = 0.f;
+                    for (size_t c = 0; c < L.maxCols; ++c) {
+                        if (c < table.columns.size() && !table.columns[c].empty()) {
+                            const float xAligned = std::round(drawX0 + x + (L.colW[c] - L.headerWidths[c]) * 0.5f);
+                            if (!engine->appendTransformed(outlineBatch, fillBatch, table.columns[c],
+                                xAligned, std::round(y), glyphScale,
+                                baseViewInfo.textColor, textView, layoutW, layoutH,
+                                nullptr, glyphScale < 1.f)) return false;
+                        }
+                        x += L.colW[c];
+                        if (c + 1 < L.maxCols) x += L.colPad;
+                    }
+                    y += L.lineH;
+                }
+
+                for (int r = 0; r < kRowsPerPage && r < (int)table.rows.size(); ++r) {
+                    const auto& rowV = table.rows[r];
+                    float x = 0.f;
+                    for (size_t c = 0; c < L.maxCols; ++c) {
+                        if (c < rowV.size() && !rowV[c].empty()) {
+                            const float tw = L.cellWidths[static_cast<size_t>(r) * L.maxCols + c];
+                            const bool ph = (r < (int)table.isPlaceholder.size() &&
+                                c < table.isPlaceholder[r].size())
+                                ? table.isPlaceholder[r][c] : false;
+                            const ColAlign a = ph ? ColAlign::Center : colAlignFor(c, L.maxCols);
+                            const float xAligned = alignX(drawX0 + x, L.colW[c], tw, a);
+                            if (!engine->appendTransformed(outlineBatch, fillBatch, rowV[c],
+                                std::round(xAligned), std::round(y), glyphScale,
+                                baseViewInfo.textColor, textView, layoutW, layoutH,
+                                nullptr, glyphScale < 1.f)) return false;
+                        }
+                        x += L.colW[c];
+                        if (c + 1 < L.maxCols) x += L.colPad;
+                    }
+                    y += L.lineH;
+                }
+            }
+
+            if (!outlineBatch.flush()) return false;
+            if (!fillBatch.flush()) return false;
+
+            const uint64_t afterAtlasGen = computeSnapshotAtlasGen_(font, snap);
+            if (afterAtlasGen == builtAtlasGen || attempt == 1) {
+                builtAtlasGen = afterAtlasGen;
+                break;
+            }
+            builtAtlasGen = afterAtlasGen;
+        }
+
+        geom.originX = originX;
+        geom.originY = originY;
+        geom.layoutW = layoutW;
+        geom.layoutH = layoutH;
+        geom.monitor = monitor;
+        geom.rot = rot;
+        geom.mirror = mirror;
+        geom.containerX = baseViewInfo.ContainerX;
+        geom.containerY = baseViewInfo.ContainerY;
+        geom.containerW = baseViewInfo.ContainerWidth;
+        geom.containerH = baseViewInfo.ContainerHeight;
+        geom.textColorRgba = textColorRgba;
+        geom.letterSpacing = baseViewInfo.LetterSpacing;
+        geom.font = font;
+        geom.fontGen = fontGen;
+        geom.atlasGen = builtAtlasGen;
+        geom.valid = true;
+    }
+
+    if (!geom.outline.draw(pageAlpha)) return false;
+    if (!geom.fill.draw(pageAlpha)) return false;
+
+    if (drawQrs && qrAlphaF > 0.f) {
+        const float qrEffectiveAlpha = pageAlpha * qrAlphaF;
+        if (qrEffectiveAlpha > 0.f) {
+            for (int t = 0; t < snap.visibleCount && t < (int)snap.layouts.size(); ++t) {
+                const auto& L = snap.layouts[t];
+                const int gi = snap.startIdx + t;
+                if (!L.qrHave || gi >= (int)snap.gameIds.size()) continue;
+                int qw = 0, qh = 0;
+                SDL_Texture* tex = ensureQrTexture_(renderer, snap.gameIds[gi], qw, qh);
+                if (!tex || qw <= 0 || qh <= 0) continue;
+
+                SDL_FRect dst{
+                    originX + L.qrDst.x,
+                    originY + L.qrDst.y,
+                    L.qrDst.w,
+                    L.qrDst.h
+                };
+                ViewInfo qrView = baseViewInfo;
+                qrView.ImageWidth = static_cast<float>(qw);
+                qrView.ImageHeight = static_cast<float>(qh);
+                SDL::renderCopyF(tex, qrEffectiveAlpha, nullptr, &dst, qrView, layoutW, layoutH);
+            }
+        }
+    }
+    return true;
+}
+
+bool ReloadableGlobalHiscores::ensureFallbackTextures_(SDL_Renderer* renderer, int compositeW, int compositeH) {
+    if (!renderer || compositeW <= 0 || compositeH <= 0) return false;
+    if (!intermediateTexture_ || compW_ != compositeW || compH_ != compositeH) {
+        if (intermediateTexture_) SDL_DestroyTexture(intermediateTexture_);
+        intermediateTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
+            SDL_TEXTUREACCESS_TARGET, compositeW, compositeH);
+        if (!intermediateTexture_) return false;
+        SDL_SetTextureBlendMode(intermediateTexture_, SDL_BLENDMODE_BLEND);
+    }
+    return true;
+}
+
+void ReloadableGlobalHiscores::renderSnapshotToFallback_(SDL_Renderer* renderer, FontManager* font,
+    const PageSnapshot& snap, float qrAlphaF, bool drawQrs) {
+    if (!intermediateTexture_ || !snap.valid || !renderer || !font) return;
     SDL_Texture* old = SDL_GetRenderTarget(renderer);
     SDL_SetRenderTarget(renderer, intermediateTexture_);
-
-    // Clear and copy cached tables
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
     SDL_RenderClear(renderer);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
 
-    if (tableTexture_) {
-        { SDL_RenderTexture(renderer, tableTexture_, nullptr, nullptr); }
-    }
+    const HighScoreView& snapHv = snap.view ? *snap.view : emptyGlobalHighScoreView();
+    GeometryBatch outlineBatch, fillBatch;
+    for (int t = 0; t < snap.visibleCount && t < (int)snap.layouts.size(); ++t) {
+        const auto& L = snap.layouts[t];
+        if (L.tableIndex < 0 || L.tableIndex >= (int)snapHv.tables.size()) continue;
+        const auto& table = snapHv.tables[L.tableIndex];
+        const float targetHeight = L.finalScale * font->getMaxHeight();
+        const auto* mip = font->getMipLevelForHeight(targetHeight);
+        if (!mip || mip->height <= 0) continue;
+        auto* engine = font->getTextEngineAtlas(mip);
+        if (!engine) continue;
+        const float glyphScale = targetHeight / mip->height;
 
-    // Add QRs on top (if QR phase allows)
-    if (qrPhase_ == QrPhase::FadingIn || qrPhase_ == QrPhase::Visible) {
-        float qrAlphaF = 1.0f;
-        if (qrPhase_ == QrPhase::FadingIn && qrFadeSec_ > 0.f) {
-            qrAlphaF = std::clamp(qrT_ / qrFadeSec_, 0.f, 1.f);
+        float y = L.panelRect.y;
+        if (!table.id.empty()) {
+            const float x = std::round((L.panelW - L.titleWidth) * 0.5f);
+            engine->append(outlineBatch, fillBatch, table.id, L.drawX0 + x, std::round(y),
+                glyphScale, baseViewInfo.textColor, glyphScale < 1.f, baseViewInfo.LetterSpacing);
+            y += L.lineH;
         }
-        const Uint8 qrAlpha = (Uint8)std::lround(qrAlphaF * 255.f);
+        float hx = 0.f;
+        for (size_t c = 0; c < L.maxCols; ++c) {
+            if (c < table.columns.size() && !table.columns[c].empty()) {
+                const float xAligned = std::round(L.drawX0 + hx + (L.colW[c] - L.headerWidths[c]) * 0.5f);
+                engine->append(outlineBatch, fillBatch, table.columns[c], xAligned, std::round(y),
+                    glyphScale, baseViewInfo.textColor, glyphScale < 1.f, baseViewInfo.LetterSpacing);
+            }
+            hx += L.colW[c] + (c + 1 < L.maxCols ? L.colPad : 0.f);
+        }
+        y += L.lineH;
+        for (int r = 0; r < kRowsPerPage && r < (int)table.rows.size(); ++r) {
+            const auto& rowV = table.rows[r];
+            float rx = 0.f;
+            for (size_t c = 0; c < L.maxCols; ++c) {
+                if (c < rowV.size() && !rowV[c].empty()) {
+                    const float tw = L.cellWidths[static_cast<size_t>(r) * L.maxCols + c];
+                    const bool ph = (r < (int)table.isPlaceholder.size() &&
+                        c < table.isPlaceholder[r].size()) ? table.isPlaceholder[r][c] : false;
+                    const float xAligned = alignX(L.drawX0 + rx, L.colW[c], tw,
+                        ph ? ColAlign::Center : colAlignFor(c, L.maxCols));
+                    engine->append(outlineBatch, fillBatch, rowV[c], std::round(xAligned), std::round(y),
+                        glyphScale, baseViewInfo.textColor, glyphScale < 1.f, baseViewInfo.LetterSpacing);
+                }
+                rx += L.colW[c] + (c + 1 < L.maxCols ? L.colPad : 0.f);
+            }
+            y += L.lineH;
+        }
+    }
+    outlineBatch.flush();
+    fillBatch.flush();
 
-        for (int t = 0; t < Nvisible; ++t) {
-            SDL_Texture* tex = qrTextures[t];
+    if (drawQrs && qrAlphaF > 0.f) {
+        const Uint8 a = static_cast<Uint8>(std::lround(std::clamp(qrAlphaF, 0.f, 1.f) * 255.f));
+        for (int t = 0; t < snap.visibleCount && t < (int)snap.layouts.size(); ++t) {
+            const auto& L = snap.layouts[t];
+            const int gi = snap.startIdx + t;
+            if (!L.qrHave || gi >= (int)snap.gameIds.size()) continue;
+            int qw = 0, qh = 0;
+            SDL_Texture* tex = ensureQrTexture_(renderer, snap.gameIds[gi], qw, qh);
             if (!tex) continue;
-
-            const auto& L = cachedTableLayouts_[t];
-            // QR dst rect is cached; no per-frame math
-            SDL_SetTextureAlphaMod(tex, qrAlpha); // (optional) add per-QR alpha cache to skip repeats
-            { SDL_RenderTexture(renderer, tex, nullptr, &L.qrDst); }
+            SDL_SetTextureAlphaMod(tex, a);
+            SDL_RenderTexture(renderer, tex, nullptr, &L.qrDst);
         }
     }
-
     SDL_SetRenderTarget(renderer, old);
-    needsRedraw_ = false;
+}
 
-    // If we just built the current page and need to enter a flip, snapshot now
-    if (pagePhase_ == PagePhase::SnapshotPending) {
-        snapshotPrevPage_(renderer, compositeW, compositeH);
+void ReloadableGlobalHiscores::draw() {
+    Component::draw();
+    if (baseViewInfo.Alpha <= 0.0f) return;
+
+    if (needsRedraw_ && reloadDebounceTimer_ <= 0.f) {
+        reloadTexture();
     }
+
+    SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
+    FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+    if (!renderer || !font || !currentSnapshot_.valid) return;
+
+    const float baseAlpha = baseViewInfo.Alpha;
+    const int layoutW = page.getLayoutWidthByMonitor(baseViewInfo.Monitor);
+    const int layoutH = page.getLayoutHeightByMonitor(baseViewInfo.Monitor);
+
+    float prevCompA = 0.f, newCompA = baseAlpha;
+    computeAlphas_(baseAlpha, prevCompA, newCompA);
+
+    const bool drawQrs = (qrPhase_ == QrPhase::FadingIn || qrPhase_ == QrPhase::Visible);
+    float qrAlphaF = 0.f;
+    if (drawQrs) {
+        qrAlphaF = (qrPhase_ == QrPhase::FadingIn && qrFadeSec_ > 0.f)
+            ? std::clamp(qrT_ / qrFadeSec_, 0.f, 1.f)
+            : 1.f;
+    }
+
+    const bool canDrawDirect =
+        (std::abs(baseViewInfo.Angle) <= 0.001f) && !baseViewInfo.hasReflection;
+
+    if (canDrawDirect) {
+        const float originX = baseViewInfo.XRelativeToOrigin();
+        const float originY = baseViewInfo.YRelativeToOrigin();
+
+        if (pagePhase_ == PagePhase::Crossfading && prevSnapshot_.valid && prevCompA > 0.f) {
+            drawSnapshotBatched_(renderer, font, prevSnapshot_, originX, originY,
+                prevCompA, qrAlphaF, drawQrs, layoutW, layoutH);
+        }
+        if (newCompA > 0.f) {
+            drawSnapshotBatched_(renderer, font, currentSnapshot_, originX, originY,
+                newCompA, qrAlphaF, drawQrs, layoutW, layoutH);
+        }
+        return;
+    }
+
+    // Fallback offscreen target path when component uses rotation or reflection
+    if (!ensureFallbackTextures_(renderer, std::max(1, compW_), std::max(1, compH_))) return;
+    SDL_FRect rect = {
+        baseViewInfo.XRelativeToOrigin(),
+        baseViewInfo.YRelativeToOrigin(),
+        (float)compW_,
+        (float)compH_
+    };
+    if (pagePhase_ == PagePhase::Crossfading && prevSnapshot_.valid && prevCompA > 0.f) {
+        renderSnapshotToFallback_(renderer, font, prevSnapshot_, qrAlphaF, drawQrs);
+        SDL::renderCopyF(intermediateTexture_, prevCompA, nullptr, &rect, baseViewInfo, layoutW, layoutH);
+    }
+    if (newCompA > 0.f) {
+        renderSnapshotToFallback_(renderer, font, currentSnapshot_, qrAlphaF, drawQrs);
+        SDL::renderCopyF(intermediateTexture_, newCompA, nullptr, &rect, baseViewInfo, layoutW, layoutH);
+    }
+}
+
+bool ReloadableGlobalHiscores::appendRenderState(uint64_t& hash) const {
+    if (quantizeAlpha8(baseViewInfo.Alpha) == 0 && quantizeAlpha8(baseViewInfo.BackgroundAlpha) == 0) {
+        hashMixU64(hash, 0x474849535f484944ULL); // hidden ReloadableGlobalHiscores
+        hashMixU64(hash, static_cast<uint64_t>(baseViewInfo.Layer));
+        return true;
+    }
+    if (tablesNeedRedraw_ || needsRedraw_ || pagePhase_ != PagePhase::Single || qrPhase_ == QrPhase::FadingIn) {
+        return false;
+    }
+    hashMixU64(hash, 3ULL);
+    hashCommonViewInfo(hash, baseViewInfo);
+    hashMixU64(hash, reinterpret_cast<uintptr_t>(highScoreTablePtr_.get()));
+    hashMixU64(hash, currentSnapshot_.valid ? 1ULL : 0ULL);
+    hashMixU64(hash, reinterpret_cast<uintptr_t>(currentSnapshot_.view.get()));
+    hashMixU64(hash, static_cast<uint64_t>(currentSnapshot_.startIdx));
+    hashMixU64(hash, static_cast<uint64_t>(currentSnapshot_.visibleCount));
+    hashMixU64(hash, static_cast<uint64_t>(currentSnapshot_.layouts.size()));
+    hashMixU64(hash, reinterpret_cast<uintptr_t>(currentSnapshot_.geom.get()));
+    hashMixU64(hash, static_cast<uint64_t>(qrPhase_));
+    hashMixU64(hash, static_cast<uint64_t>(gridPageIndex_));
+    hashMixU64(hash, lastSeenGlobalRevision_);
+    hashMixU64(hash, static_cast<uint64_t>(compW_));
+    hashMixU64(hash, static_cast<uint64_t>(compH_));
+    hashMixString(hash, cachedIscoredId_);
+    hashMixU64(hash, static_cast<uint64_t>(currentSnapshot_.gameIds.size()));
+    for (const auto& id : currentSnapshot_.gameIds) {
+        hashMixString(hash, id);
+    }
+    return true;
 }

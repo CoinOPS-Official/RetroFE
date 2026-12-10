@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "ControllerSlots.h"
 
 const int cMaxJoy = 4;
 
@@ -29,7 +30,7 @@ class InputHandler;
 class UserInput
 {
 public:
-    enum KeyCode_E
+    enum KeyCode_E : unsigned int
     {
         KeyCodeNull,
         KeyCodeUp,
@@ -111,6 +112,8 @@ public:
     bool lastKeyPressed(KeyCode_E code) const;
     bool newKeyPressed(KeyCode_E code) const;
     bool infoTogglePressed(KeyCode_E code) const;
+    const std::vector<std::string>& layoutCycleNames() const { return layoutCycleNames_; }
+    bool layoutCyclePressed(std::size_t index) const { return infoTogglePulse_[KeyCodeMax + index]; }
     void clearJoysticks();
     void reconfigure();
     void updateKeystate();
@@ -125,7 +128,8 @@ private:
     };
     std::map<InputHandler*, std::string> bindingTokens_;
     std::vector<InfoToggleBinding> infoToggleBindings_;
-    bool infoTogglePulse_[KeyCodeMax]{};
+    std::vector<std::string> layoutCycleNames_;
+    std::vector<Uint8> infoTogglePulse_;
     bool MapKey(const std::string& keyDescription, KeyCode_E key);
     bool MapKey(const std::string& keyDescription, KeyCode_E key, bool required);
     bool HandleInputMapping(const std::string& token, KeyCode_E key, const std::string& configKey);
@@ -135,9 +139,10 @@ private:
     SDL_JoystickID joysticks_[cMaxJoy];
     SDL_JoystickID gameControllers_[cMaxJoy];
     bool sdlGameController_{ false };
+    ControllerSlots controllerSlots_;
     std::vector<std::pair<InputHandler *, KeyCode_E> > keyHandlers_;
-    bool lastKeyState_[KeyCodeMax]; 
-    bool currentKeyState_[KeyCodeMax];
-    Uint64 lastInputTime_[KeyCodeMax];
+    std::vector<Uint8> lastKeyState_;
+    std::vector<Uint8> currentKeyState_;
+    std::vector<Uint64> lastInputTime_;
     static const Uint32 DEBOUNCE_MS = 100; // 100ms lockout for bouncy hardware
 };

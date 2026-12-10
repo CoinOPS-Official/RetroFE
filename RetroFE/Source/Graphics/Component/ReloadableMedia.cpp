@@ -365,9 +365,7 @@ Component* ReloadableMedia::reloadTexture() {
             (void)config_.getProperty("collections." + selectedItem->name + "." + type, basename);
         }
 
-        bool overwriteXML = false;
-        config_.getProperty(OPTION_OVERWRITEXML, overwriteXML);
-        if (!defined || overwriteXML) // No basename was found yet; check the info in stead
+        if (!defined || config_.getBool(OPTION_OVERWRITEXML, false)) // No basename was found yet; check the info in stead
         {
             std::string basename_tmp;
             selectedItem->getInfo(type, basename_tmp);
@@ -501,7 +499,7 @@ Component* ReloadableMedia::findComponent(
             std::string layoutName;
             config_.getProperty("collections." + collection + ".layout", layoutName);
             if (layoutName == "") {
-                config_.getProperty(OPTION_LAYOUT, layoutName);
+                layoutName = config_.getString(OPTION_LAYOUT);
             }
             if (commonMode_) {
                 imagePath = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName, "collections", "_common");
@@ -588,6 +586,21 @@ bool ReloadableMedia::isPlaylistDrivenType_() const {
     return false;
 }
 
+
+bool ReloadableMedia::appendRenderState(uint64_t& hash) const {
+    if (quantizeAlpha8(baseViewInfo.Alpha) == 0 && quantizeAlpha8(baseViewInfo.BackgroundAlpha) == 0) {
+        hashMixU64(hash, 0x524d45445f484944ULL); // hidden ReloadableMedia
+        hashMixU64(hash, static_cast<uint64_t>(baseViewInfo.Layer));
+        return true;
+    }
+    hashMixU64(hash, 2ULL);
+    hashMixU64(hash, reinterpret_cast<uintptr_t>(loadedComponent_));
+    hashCommonViewInfo(hash, baseViewInfo);
+    if (!loadedComponent_) {
+        return true;
+    }
+    return loadedComponent_->appendRenderState(hash);
+}
 
 std::string_view ReloadableMedia::filePath() {
     if (loadedComponent_ != nullptr) {

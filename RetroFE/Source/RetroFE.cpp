@@ -29,6 +29,9 @@
 #include "Database/GlobalHiScores.h"
 #include "Database/LocalHiScores.h"
 #include "Execute/Launcher.h"
+#ifndef WIN32
+#include "Execute/Platform/Unix/UnixProcessManager.h"
+#endif
 #include "Graphics/Component/ScrollingList.h"
 #include "Graphics/Page.h"
 #include "Graphics/PageBuilder.h"
@@ -45,6 +48,10 @@
 #include "Video/VideoFactory.h"
 #include "Video/GStreamerVideo.h"
 #include "Video/VideoPool.h"
+#include "Graphics/Component/Component.h"
+#ifdef RETROFE_HAVE_FFMPEG
+#include "Video/FFmpegVideo.h"
+#endif
 #ifdef RETROFE_HAVE_GST_VULKAN
 #include "Video/VulkanVideoInterop.h"
 #endif
@@ -61,6 +68,8 @@
 #include <vector>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <curl/curl.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
@@ -102,6 +111,8 @@ RetroFE::RetroFE(Configuration& c)
 	attractMode_ = false;
 	attractModePlaylistCollectionNumber_ = 0;
 	firstPlaylist_ = "all"; // todo
+	const char* disableSkipEnv = std::getenv("RETROFE_DISABLE_SECONDARY_SKIP");
+	disableSecondarySkip_ = (disableSkipEnv && std::strcmp(disableSkipEnv, "1") == 0);
 }
 
 RestrictorManager g_restrictorManager;
@@ -134,7 +145,22 @@ void RetroFE::waitForInitializationThread(int* status) {
 	SDL_WaitThread(thread, status ? status : &ignoredStatus);
 }
 
+void RetroFE::invalidateSecondaryMonitors(int frames) {
+	const int screenCount = SDL::getScreenCount();
+	if (static_cast<int>(lastSecondaryRenderHash_.size()) != screenCount) {
+		lastSecondaryRenderHash_.assign(screenCount, 0);
+		secondaryRenderHashValid_.assign(screenCount, false);
+		secondaryForceRedrawFrames_.assign(screenCount, frames);
+		return;
+	}
+	std::fill(secondaryRenderHashValid_.begin(), secondaryRenderHashValid_.end(), false);
+	for (int& pending : secondaryForceRedrawFrames_) {
+		pending = std::max(pending, frames);
+	}
+}
+
 void RetroFE::render() {
+	performanceMonitor_.setEnabled(showFps_);
 	static double accumulatedRenderMs = 0.0;
 	static int framesSinceFpsUpdate = 0;
 	static double displayedFps = 0.0;
@@ -145,9 +171,6 @@ void RetroFE::render() {
 	static size_t displayedMemMB = 0;
 
 	// --- Live Work and Window Stats ---
-	static double displayedWorkMsLive = 0.0;
-	static uint64_t lastWorkLateUpdatePerfTicks = 0;
-	static double workSumMsInWindow = 0.0;
 	static double lateSumUsInWindow = 0.0;
 	static double lateMaxUsInWindow = 0.0;
 	static double displayedLateAvgUs = 0.0;
@@ -183,7 +206,47 @@ void RetroFE::render() {
 	// 1. Clear the backbuffer and draw the current page
 	// ---------------------------------------------------------
 
-	for (int i = 0; i < SDL::getScreenCount(); ++i) {
+	const int screenCount = SDL::getScreenCount();
+	if (currentPage_ != lastRenderedPage_) {
+		lastRenderedPage_ = currentPage_;
+		invalidateSecondaryMonitors(2);
+	}
+	if (static_cast<int>(lastSecondaryRenderHash_.size()) != screenCount) {
+		lastSecondaryRenderHash_.assign(screenCount, 0);
+		secondaryRenderHashValid_.assign(screenCount, false);
+		secondaryForceRedrawFrames_.assign(screenCount, 2);
+	}
+	std::vector<bool> renderScreen(screenCount, true);
+	for (int i = 1; i < screenCount; ++i) {
+		if (disableSecondarySkip_ || !currentPage_) continue;
+		uint64_t h = 0;
+		const bool ok = currentPage_->computeMonitorRenderHash(i, h);
+		if (ok) {
+			Component::hashMixU64(h, static_cast<uint64_t>(SDL::getWindowWidth(i)));
+			Component::hashMixU64(h, static_cast<uint64_t>(SDL::getWindowHeight(i)));
+			Component::hashMixU64(h, static_cast<uint64_t>(SDL::getDisplayWidth(i)));
+			Component::hashMixU64(h, static_cast<uint64_t>(SDL::getDisplayHeight(i)));
+			Component::hashMixU64(h, static_cast<uint64_t>(SDL::getRotation(i)));
+			Component::hashMixU64(h, SDL::isMirrorEnabled(i) ? 1ULL : 0ULL);
+		}
+		if (secondaryForceRedrawFrames_[i] > 0) {
+			--secondaryForceRedrawFrames_[i];
+			lastSecondaryRenderHash_[i] = h;
+			secondaryRenderHashValid_[i] = ok;
+		}
+		else if (ok && secondaryRenderHashValid_[i] && h == lastSecondaryRenderHash_[i]) {
+			renderScreen[i] = false;
+		}
+		else {
+			lastSecondaryRenderHash_[i] = h;
+			secondaryRenderHashValid_[i] = ok;
+		}
+	}
+
+	for (int i = 0; i < screenCount; ++i) {
+		if (!renderScreen[i]) {
+			continue;
+		}
 		SDL_Renderer* rr = SDL::getRenderer(i);
 
 		if (!rr) {
@@ -295,7 +358,10 @@ void RetroFE::render() {
 	// 2. Mask Fit bars, draw HUD, present
 	// ---------------------------------------------------------
 
-	for (int i = 0; i < SDL::getScreenCount(); ++i) {
+	for (int i = 0; i < screenCount; ++i) {
+		if (!renderScreen[i]) {
+			continue;
+		}
 		SDL_Renderer* rr = SDL::getRenderer(i);
 
 		if (!rr) {
@@ -339,9 +405,9 @@ void RetroFE::render() {
 			if (debugTextAtlas_)
 			{
 				const SDL_Color yellow{255, 255, 0, 255};
-				debugTextAtlas_->draw(lastOverlayText_, 20, 20, 1.0f, yellow);
+				debugTextAtlas_->draw(lastOverlayText_, 20, 20, fpsOverlayScale_, yellow);
 				debugTextAtlas_->draw(lastStatsOverlayText_, 20,
-					24.0f + static_cast<float>(fpsOverlayH_), 1.0f, yellow);
+					24.0f + static_cast<float>(fpsOverlayH_) * fpsOverlayScale_, fpsOverlayScale_, yellow);
 			}
 		}
 
@@ -365,6 +431,16 @@ void RetroFE::render() {
 		if (traceVulkanPresent)
 			LOG_INFO("SDL", "First Vulkan presentation: entering monitor " + std::to_string(i));
 		#endif
+		if (waylandGlMultiScreenVsync_) {
+			if (i == 0 && waylandGlSwapIntervalZero_) {
+				SDL_SetRenderVSync(rr, 1);
+				waylandGlSwapIntervalZero_ = false;
+			}
+			else if (i > 0 && !waylandGlSwapIntervalZero_) {
+				SDL_SetRenderVSync(rr, 0);
+				waylandGlSwapIntervalZero_ = true;
+			}
+		}
 		bool presented = false;
 		if (showFps_)
 		{
@@ -477,9 +553,6 @@ void RetroFE::render() {
 		accumulatedRenderMs = 0.0;
 		waitingForFpsData = true;
 
-		displayedWorkMsLive = 0.0;
-		lastWorkLateUpdatePerfTicks = 0;
-		workSumMsInWindow = 0.0;
 		lateSumUsInWindow = 0.0;
 		lateMaxUsInWindow = 0.0;
 		displayedLateAvgUs = 0.0;
@@ -504,8 +577,6 @@ void RetroFE::render() {
 		accumulatedRenderMs +=
 			currentRenderBusyMs;
 
-		workSumMsInWindow +=
-			this->lastBusyWorkMs_;
 
 		// lastBusyWorkMs_ is the completed previous frame's main-thread work
 		// with SDL_RenderPresent/VSync blocking removed.
@@ -662,36 +733,9 @@ void RetroFE::render() {
 			accumulatedRenderMs = 0.0;
 			waitingForFpsData = false;
 
-			workSumMsInWindow = 0.0;
 			lateSumUsInWindow = 0.0;
 			lateMaxUsInWindow = 0.0;
 			workSampleCount = 0;
-		}
-
-		// --- C. Live Work Update (10Hz) ---
-		const uint64_t nowPerfTicks =
-			SDL_GetPerformanceCounter();
-
-		const uint64_t updateIntervalTicks =
-			static_cast<uint64_t>(
-				static_cast<double>(freq_) *
-				0.1
-				);
-
-		if (lastWorkLateUpdatePerfTicks == 0 ||
-			(nowPerfTicks -
-				lastWorkLateUpdatePerfTicks) >=
-			updateIntervalTicks)
-		{
-			lastWorkLateUpdatePerfTicks =
-				nowPerfTicks;
-
-			displayedWorkMsLive =
-				std::round(
-					this->lastBusyWorkMs_ *
-					100.0
-				) /
-				100.0;
 		}
 
 		// --- D. Visual Coalescing Gate ---
@@ -724,57 +768,33 @@ void RetroFE::render() {
 				);
 			}
 
-			if (waitingForFpsData) {
-				snprintf(
-					overlayText,
-					sizeof(overlayText),
-					"FPS: -- | Frame: -- ms | Busy: -- ms | "
-					"Present: -- ms | Late(avg/max): --/-- us | "
-					"Draw: -- ms | Mem: -- MB | Res: %dx%d",
-					outW,
-					outH
-				);
+			const auto usage = performanceMonitor_.snapshot();
+			auto percentage = [](double value) {
+				if (value < 0) return std::string("N/A");
+				char text[24]; snprintf(text, sizeof(text), "%.0f%%", value);
+				return std::string(text);
+			};
+			const auto cpuSystem = percentage(usage.cpuSystem);
+			const auto cpuApp = percentage(usage.cpuApp);
+			const auto gpu = percentage(usage.gpu);
+			char fps[24];
+			if (waitingForFpsData) snprintf(fps, sizeof(fps), "--");
+			else snprintf(fps, sizeof(fps), "%.1f", displayedFps);
+			snprintf(overlayText, sizeof(overlayText),
+				"FPS: %s | CPU: %s system / %s app",
+				fps, cpuSystem.c_str(), cpuApp.c_str());
+			snprintf(statsText, sizeof(statsText),
+				"GPU: %s %s | RAM: %zu MiB app | %dx%d",
+				gpu.c_str(), usage.gpuSystem ? "system" : "app",
+				displayedMemMB, outW, outH);
 
-				snprintf(
-					statsText,
-					sizeof(statsText),
-					"Busy 1s avg/p95/p99/max: --/--/--/-- ms | "
-					">8.33: -- | >16.67: --"
-				);
-			}
-			else {
-				snprintf(
-					overlayText,
-					sizeof(overlayText),
-					"FPS: %.1f | Frame: %.2f ms | "
-					"Busy: %.2f ms | Present: %.2f ms | "
-					"Late(avg/max): %.1f/%.0f us | "
-					"Draw: %.2f ms | Mem: %zu MB | "
-					"Res: %dx%d",
-					displayedFps,
-					this->lastFrameTimeMs_,
-					displayedWorkMsLive,
-					this->lastPresentWaitMs_,
-					displayedLateAvgUs,
-					displayedLateMaxUs,
-					displayedRenderMs,
-					displayedMemMB,
-					outW,
-					outH
-				);
-
-				snprintf(
-					statsText,
-					sizeof(statsText),
-					"Busy 1s avg/p95/p99/max: %.2f/%.2f/%.2f/%.2f ms | "
-					">8.33: %u | >16.67: %u",
-					displayedWorkAvgMs,
-					displayedWorkP95Ms,
-					displayedWorkP99Ms,
-					displayedWorkMaxMs,
-					displayedWorkOver833,
-					displayedWorkOver1667
-				);
+			// Keep both lines visible on smaller outputs without shrinking normal HD text.
+			if (debugFont_) {
+				int width1 = 0, width2 = 0, height = 0;
+				TTF_GetStringSize(debugFont_, overlayText, 0, &width1, &height);
+				TTF_GetStringSize(debugFont_, statsText, 0, &width2, &height);
+				fpsOverlayScale_ = std::min(1.0f, static_cast<float>(std::max(1, outW - 40)) /
+					static_cast<float>(std::max({1, width1, width2})));
 			}
 
 			// Measure only when the displayed values change.
@@ -783,7 +803,7 @@ void RetroFE::render() {
 				fpsOverlayH_ = debugFont_ ? TTF_GetFontHeight(debugFont_) : 0;
 			}
 
-			// Second line: rolling busy-work distribution.
+			// Second line: GPU activity, application memory and physical output.
 			if (lastStatsOverlayText_ != statsText) {
 				lastStatsOverlayText_ = statsText;
 
@@ -813,10 +833,7 @@ void RetroFE::render() {
 		lastFpsUpdateTimestamp = 0;
 		waitingForFpsData = false;
 
-		displayedWorkMsLive = 0.0;
-		lastWorkLateUpdatePerfTicks = 0;
 
-		workSumMsInWindow = 0.0;
 		lateSumUsInWindow = 0.0;
 		lateMaxUsInWindow = 0.0;
 
@@ -852,8 +869,7 @@ int RetroFE::initialize(void* context) {
 	// by the main loop. Do not call g_restrictorManager.waitForCompletion()
 	// from this background initialization thread.
 
-	bool globalHiscoresEnabled = false;
-	instance->config_.getProperty(OPTION_GLOBALHISCORESENABLED, globalHiscoresEnabled);
+	bool globalHiscoresEnabled = instance->config_.getBool(OPTION_GLOBALHISCORESENABLED, false);
 
 	// Run community payload synchronizations in parallel with the splash screen animation
 	PayloadSync::Config psCfg = PayloadSync::Config::LoadFrom(instance->config_);
@@ -954,8 +970,7 @@ void RetroFE::launchEnter() {
 	bool reboot = false;
 	config_.getProperty("launchers." + launcherName + ".reboot", reboot);
 
-	bool unloadSDL = false;
-	config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+	bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 
 	// Only perform the unloadSDL cycle if we are NOT rebooting.
 	if (unloadSDL && !reboot)
@@ -976,6 +991,34 @@ void RetroFE::launchEnter() {
 	if (musicPlayer_) {
 		musicPlayer_->onGameLaunchStart();
 	}
+
+    // Keep renderers, input and the secondary display alive; only retire assets
+    // owned by logical primary monitor 0. Explicit 0 restores retained assets.
+    const char* releasePrimary = SDL_getenv("RETROFE_RELEASE_PRIMARY_ASSETS");
+    if (!unloadSDL && !reboot && (!releasePrimary || std::string_view(releasePrimary) != "0")) {
+        const Uint64 begin = SDL_GetTicksNS();
+        if (auto* renderer = SDL::getRenderer(0)) SDL_FlushRenderer(renderer);
+        VideoPool::cleanupMonitor(0); // Mark before components return their videos.
+        auto suspend = [this](Page* page) {
+            if (page && page->suspendGraphicsForMonitor(0))
+                launchSuspendedPages_.push_back(page);
+        };
+        suspend(currentPage_);
+        auto dormant = pages_;
+        while (!dormant.empty()) { suspend(dormant.top()); dormant.pop(); }
+        // Suspension drops image consumers and returns pooled videos. Finish
+        // abandoned reads/decodes and decoder retirement before Launcher::run;
+        // otherwise those allocations overlap the emulator's startup peak.
+        Image::waitForAsyncLoads();
+        ThreadPool::getInstance().wait();
+        Image::cleanupTextureCache(0);
+#ifdef RETROFE_HAVE_FFMPEG
+        FFmpegVideo::waitForRetirements();
+#endif
+        LOG_INFO("PrimaryAssets", "Release complete before emulator launch; monitor 0 pages=" +
+            std::to_string(launchSuspendedPages_.size()) + " synchronous_ms=" +
+            std::to_string((SDL_GetTicksNS() - begin) / 1000000.0));
+    }
 #ifdef WIN32
 	Utils::postMessage("MediaplayerHiddenWindow", 0x8001, 75, 0);
 #endif
@@ -988,9 +1031,20 @@ void RetroFE::launchExit(bool userInitiated) {
 
 	currentPage_->setIsLaunched(false);
 	VideoPool::shuttingDown_ = false;
+    if (!launchSuspendedPages_.empty()) {
+        const Uint64 begin = SDL_GetTicksNS();
+        for (auto* page : launchSuspendedPages_)
+            page->resumeGraphicsForMonitor(0, page == currentPage_);
+        launchSuspendedPages_.clear();
+        // Rebind the same selection, including playlist changes made by launch.
+        currentPage_->onNewItemSelected();
+        preparePageForFirstRender(currentPage_);
+        LOG_INFO("PrimaryAssets", "Restored monitor 0 preparation_ms=" +
+            std::to_string((SDL_GetTicksNS() - begin) / 1000000.0));
+    }
 
-	bool unloadSDL = false;
-	config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+
+	bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 
 	if (unloadSDL)
 	{
@@ -1068,8 +1122,7 @@ void RetroFE::launchExit(bool userInitiated) {
 		LocalHiScores::getInstance().runHi2TxtAsync(launchedGame);
 	}
 
-	bool globalHiscoresEnabled = false;
-	config_.getProperty(OPTION_GLOBALHISCORESENABLED, globalHiscoresEnabled);
+	bool globalHiscoresEnabled = config_.getBool(OPTION_GLOBALHISCORESENABLED, false);
 
 	if (globalHiscoresEnabled)
 	{
@@ -1103,8 +1156,7 @@ void RetroFE::freeGraphicsMemory() {
 	}
 
 	// 3. Complete system-wide SDL teardown
-	bool unloadSDL = false;
-	config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+	bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 	if (unloadSDL) {
 		if (debugTextAtlas_) { delete debugTextAtlas_; debugTextAtlas_ = nullptr; }
 		lastOverlayText_.clear();
@@ -1128,8 +1180,7 @@ void RetroFE::freeGraphicsMemory() {
 
 // Optionally set up SDL, and load the textures
 void RetroFE::allocateGraphicsMemory() {
-	bool unloadSDL = false;
-	config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+	bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 	if (unloadSDL) {
 		SDL::initialize(config_);
 		if (musicPlayer_) {
@@ -1146,6 +1197,11 @@ void RetroFE::allocateGraphicsMemory() {
 
 // Deinitialize RetroFE
 bool RetroFE::deInitialize() {
+#ifndef WIN32
+    if (!UnixProcessManager::finishPendingMameSaves()) {
+        LOG_ERROR("ProcessManager", "MAME did not finish before shutdown; its process group still exists.");
+    }
+#endif
     cancelPayloadSync_.store(true);
     if (payloadSyncFuture_.valid()) {
         try { payloadSyncFuture_.get(); }
@@ -1240,8 +1296,7 @@ void RetroFE::preparePageForFirstRender(Page* page, int maxPasses) {
 // Run RetroFE
 bool RetroFE::run() {
 #ifdef WIN32    
-	bool highPriority = false;
-	config_.getProperty(OPTION_HIGHPRIORITY, highPriority);
+	bool highPriority = config_.getBool(OPTION_HIGHPRIORITY, false);
 	if (highPriority) {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 		SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
@@ -1255,6 +1310,17 @@ bool RetroFE::run() {
 	// Spin up SDL and font frameworks instantly so we can show the screen
 	if (!SDL::initialize(config_))
 		return false;
+	{
+		const char* videoDriver = SDL_GetCurrentVideoDriver();
+		const char* backendName = (SDL::getScreenCount() > 0 && SDL::getRenderer(0))
+			? SDL_GetRendererName(SDL::getRenderer(0))
+			: nullptr;
+		waylandGlMultiScreenVsync_ = SDL::getScreenCount() > 1 &&
+			config_.getBool(OPTION_VSYNC, false) &&
+			videoDriver && std::string(videoDriver) == "wayland" &&
+			backendName && (std::string(backendName) == "opengles2" || std::string(backendName) == "opengl");
+		waylandGlSwapIntervalZero_ = false;
+	}
 	if (!fontcache_.initialize())
 		return false;
 
@@ -1329,7 +1395,7 @@ bool RetroFE::run() {
 	// =================================================================
 	// Sequentially extract tracking values from config_ now so that the main
 	// thread isn't inspecting properties while the background thread starts up.
-	config_.getProperty(OPTION_SHOWFPS, showFps_);
+	showFps_ = config_.getBool(OPTION_SHOWFPS, false);
 	if (showFps_)
 	{
 		std::string fontPath = Configuration::absolutePath + "/font.ttf";
@@ -1356,38 +1422,25 @@ bool RetroFE::run() {
 	double preloadTime = 0;
 
 	// Initialize video settings properties
-	bool videoEnable = true;
-	int videoLoop = 0;
-	config_.getProperty(OPTION_VIDEOENABLE, videoEnable);
-	config_.getProperty(OPTION_VIDEOLOOP, videoLoop);
+	bool videoEnable = config_.getBool(OPTION_VIDEOENABLE, true);
+	int videoLoop = config_.getInt(OPTION_VIDEOLOOP, 0);
 	VideoFactory::setEnabled(videoEnable);
 	VideoFactory::setNumLoops(videoLoop);
 
 	VideoPool::shuttingDown_ = false;
 
 	// Extract Attract Mode engine options
-	bool attractModeFast = false;
-	int attractModeTime = 0;
-	int attractModeNextTime = 0;
-	int attractModePlaylistTime = 0;
-	int attractModeCollectionTime = 0;
-	int attractModeMinTime = 1000;
-	int attractModeMaxTime = 5000;
-	bool attractModeLaunch = false;
-	std::string attractModeLaunchMinMaxScrolls = "3,5";
+	int attractModeTime = config_.getInt(OPTION_ATTRACTMODETIME, 0);
+	int attractModeNextTime = config_.getInt(OPTION_ATTRACTMODENEXTTIME, 0);
+	int attractModePlaylistTime = config_.getInt(OPTION_ATTRACTMODEPLAYLISTTIME, 0);
+	int attractModeCollectionTime = config_.getInt(OPTION_ATTRACTMODECOLLECTIONTIME, 0);
+	int attractModeMinTime = config_.getInt(OPTION_ATTRACTMODEMINTIME, 1000);
+	int attractModeMaxTime = config_.getInt(OPTION_ATTRACTMODEMAXTIME, 5000);
 
-	config_.getProperty(OPTION_ATTRACTMODETIME, attractModeTime);
-	config_.getProperty(OPTION_ATTRACTMODENEXTTIME, attractModeNextTime);
-	config_.getProperty(OPTION_ATTRACTMODEPLAYLISTTIME, attractModePlaylistTime);
-	config_.getProperty(OPTION_ATTRACTMODECOLLECTIONTIME, attractModeCollectionTime);
-	config_.getProperty(OPTION_ATTRACTMODEMINTIME, attractModeMinTime);
-	config_.getProperty(OPTION_ATTRACTMODEMAXTIME, attractModeMaxTime);
-
-	std::string firstCollection = "Main";
-	config_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-	config_.getProperty(OPTION_ATTRACTMODEFAST, attractModeFast);
-	config_.getProperty(OPTION_ATTRACTMODELAUNCH, attractModeLaunch);
-	config_.getProperty(OPTION_ATTRACTMODELAUNCHMINMAXSCROLLS, attractModeLaunchMinMaxScrolls);
+	std::string firstCollection = config_.getString(OPTION_FIRSTCOLLECTION, "Main");
+	bool attractModeFast = config_.getBool(OPTION_ATTRACTMODEFAST, false);
+	bool attractModeLaunch = config_.getBool(OPTION_ATTRACTMODELAUNCH, false);
+	std::string attractModeLaunchMinMaxScrolls = config_.getString(OPTION_ATTRACTMODELAUNCHMINMAXSCROLLS, "3,5");
 
 	std::vector<std::string> attMinMaxVec;
 	Utils::listToVector(attractModeLaunchMinMaxScrolls, attMinMaxVec, ',');
@@ -1407,24 +1460,19 @@ bool RetroFE::run() {
 		});
 
 	// Extract FPS pacing details
-	int fps = 60;
-	int fpsIdle = 60;
-	config_.getProperty(OPTION_FPS, fps);
-	config_.getProperty(OPTION_FPSIDLE, fpsIdle);
+	int fps = config_.getInt(OPTION_FPS, 60);
+	int fpsIdle = config_.getInt(OPTION_FPSIDLE, 60);
 	double fpsTime = 1000.0 / static_cast<double>(fps);
 	double fpsIdleTime = 1000.0 / static_cast<double>(fpsIdle);
-	bool vSync = false;
-	config_.getProperty(OPTION_VSYNC, vSync);
+	bool vSync = config_.getBool(OPTION_VSYNC, false);
 
-	bool screensaver = false;
-	config_.getProperty(OPTION_SCREENSAVER, screensaver);
-	config_.getProperty(OPTION_KIOSK, kioskLock_);
+	bool screensaver = config_.getBool(OPTION_SCREENSAVER, false);
+	kioskLock_ = config_.getBool(OPTION_KIOSK, false);
 
 	// Extract Collection Navigation UI shortcuts properties
 	std::string settingsCollection = "";
 	std::string settingsPlaylist = "settings";
-	std::string settingsCollectionPlaylist;
-	config_.getProperty(OPTION_SETTINGSCOLLECTIONPLAYLIST, settingsCollectionPlaylist);
+	std::string settingsCollectionPlaylist = config_.getString(OPTION_SETTINGSCOLLECTIONPLAYLIST);
 	if (size_t position = settingsCollectionPlaylist.find(":"); position != std::string::npos)
 	{
 		settingsCollection = settingsCollectionPlaylist.substr(0, position);
@@ -1434,8 +1482,7 @@ bool RetroFE::run() {
 
 	std::string quickListCollection = "";
 	std::string quickListPlaylist = "quicklist";
-	std::string quickListCollectionPlaylist;
-	config_.getProperty(OPTION_QUICKLISTCOLLECTIONPLAYLIST, quickListCollectionPlaylist);
+	std::string quickListCollectionPlaylist = config_.getString(OPTION_QUICKLISTCOLLECTIONPLAYLIST);
 	if (size_t position = quickListCollectionPlaylist.find(":"); position != std::string::npos)
 	{
 		quickListCollection = quickListCollectionPlaylist.substr(0, position);
@@ -1443,8 +1490,7 @@ bool RetroFE::run() {
 		config_.setProperty("quickListPlaylist", quickListPlaylist);
 	}
 
-	bool globalHiscoresEnabled = false;
-	config_.getProperty(OPTION_GLOBALHISCORESENABLED, globalHiscoresEnabled);
+	bool globalHiscoresEnabled = config_.getBool(OPTION_GLOBALHISCORESENABLED, false);
 
 	// =================================================================
 	// PHASE 4: ASYNC INITIALIZATION KICKOFF
@@ -1605,6 +1651,14 @@ bool RetroFE::run() {
 				running = false;
 				break;
 			}
+			if (e.type == SDL_EVENT_WINDOW_EXPOSED ||
+				e.type == SDL_EVENT_WINDOW_RESIZED ||
+				e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+				e.type == SDL_EVENT_WINDOW_RESTORED ||
+				e.type == SDL_EVENT_WINDOW_SHOWN ||
+				e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
+				invalidateSecondaryMonitors(2);
+			}
 			input_.update(e);
 		}
 		if (!running) break;
@@ -1736,8 +1790,7 @@ bool RetroFE::run() {
 			case RETROFE_ENTER:
 			if (currentPage_ && currentPage_->isIdle())
 			{
-				bool startCollectionEnter = false;
-				config_.getProperty(OPTION_STARTCOLLECTIONENTER, startCollectionEnter);
+				bool startCollectionEnter = config_.getBool(OPTION_STARTCOLLECTIONENTER, false);
 				nextPageItem_ = currentPage_->getSelectedItem();
 				if (!splashMode && startCollectionEnter && !nextPageItem_->leaf)
 				{
@@ -1763,8 +1816,7 @@ bool RetroFE::run() {
 				currentPage_ = nullptr;  // Prevent dangling pointer
 
 				// Find first collection to load
-				std::string firstCollection = "Main";
-				config_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
+				std::string firstCollection = config_.getString(OPTION_FIRSTCOLLECTION, "Main");
 
 				// Load new page with error checking
 				currentPage_ = loadPage(firstCollection);
@@ -1779,8 +1831,7 @@ bool RetroFE::run() {
 				currentPage_->setLocked(kioskLock_);
 
 				// Add collections to cycle
-				std::string cycleString;
-				config_.getProperty(OPTION_CYCLECOLLECTION, cycleString);
+				std::string cycleString = config_.getString(OPTION_CYCLECOLLECTION);
 				Utils::listToVector(cycleString, collectionCycle_, ',');
 				collectionCycleIt_ = collectionCycle_.begin();
 
@@ -1805,7 +1856,7 @@ bool RetroFE::run() {
 				}
 
 				// Get first playlist setting
-				config_.getProperty(OPTION_FIRSTPLAYLIST, firstPlaylist_);
+				firstPlaylist_ = config_.getString(OPTION_FIRSTPLAYLIST, firstPlaylist_);
 
 				// Check collection-specific playlist setting if needed
 				if (firstPlaylist_.empty() || firstCollection != currentPage_->getCollectionName()) {
@@ -1827,10 +1878,8 @@ bool RetroFE::run() {
 				}
 
 				// Handle screensaver/random start settings
-				bool randomStart = false;
-				bool screensaver = false;
-				config_.getProperty(OPTION_RANDOMSTART, randomStart);
-				config_.getProperty(OPTION_SCREENSAVER, screensaver);
+				bool randomStart = config_.getBool(OPTION_RANDOMSTART, false);
+				bool screensaver = config_.getBool(OPTION_SCREENSAVER, false);
 
 				if (screensaver || randomStart) {
 					if (currentPage_->getPlaylistName() == "all")
@@ -1927,8 +1976,7 @@ bool RetroFE::run() {
 			if (currentPage_->getScrolling() == Page::ScrollDirectionIdle && currentPage_->isMenuIdle())
 			{
 				nextPageItem_ = currentPage_->getSelectedItem();
-				bool enterOnCollection = true;
-				config_.getProperty(OPTION_ENTERONCOLLECTION, enterOnCollection);
+				bool enterOnCollection = config_.getBool(OPTION_ENTERONCOLLECTION, true);
 				if (nextPageItem_->leaf || (!attractMode_ && !enterOnCollection))
 					setState(RETROFE_HIGHLIGHT_REQUEST);
 				else
@@ -1957,8 +2005,7 @@ bool RetroFE::run() {
 					setState(RETROFE_PLAYLIST_REQUEST);
 					// return to last playlist
 					// todo move to function for re-use
-					bool rememberMenu = false;
-					config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+					bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 
 					std::string autoPlaylist = "all";
 
@@ -2024,8 +2071,7 @@ bool RetroFE::run() {
 					setState(RETROFE_PLAYLIST_REQUEST);
 					// return to last playlist
 					// todo move to function for re-use
-					bool rememberMenu = false;
-					config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+					bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 
 					std::string autoPlaylist = "all";
 
@@ -2088,8 +2134,7 @@ bool RetroFE::run() {
 			// Switch playlist; start onHighlightExit animation
 			case RETROFE_PLAYLIST_REQUEST:
 
-			inputClear = false;
-			config_.getProperty(OPTION_PLAYLISTINPUTCLEAR, inputClear);
+			inputClear = config_.getBool(OPTION_PLAYLISTINPUTCLEAR, false);
 			if (inputClear)
 			{
 				// Empty event queue
@@ -2150,8 +2195,7 @@ bool RetroFE::run() {
 
 			// Jump in menu; start onMenuJumpExit animation
 			case RETROFE_MENUJUMP_REQUEST:
-			inputClear = false;
-			config_.getProperty(OPTION_JUMPINPUTCLEAR, inputClear);
+			inputClear = config_.getBool(OPTION_JUMPINPUTCLEAR, false);
 			if (inputClear)
 			{
 				// Empty event queue
@@ -2260,7 +2304,7 @@ bool RetroFE::run() {
 					config_.getProperty("collections." + quickListCollection + ".layout", layoutName);
 					if (layoutName == "")
 					{
-						config_.getProperty(OPTION_LAYOUT, layoutName);
+						layoutName = config_.getString(OPTION_LAYOUT);
 					}
 					PageBuilder pb(layoutName, getLayoutFileName(), config_, &fontcache_);
 
@@ -2345,7 +2389,7 @@ bool RetroFE::run() {
 					config_.getProperty("collections." + settingsCollection + ".layout", layoutName);
 					if (layoutName == "")
 					{
-						config_.getProperty(OPTION_LAYOUT, layoutName);
+						layoutName = config_.getString(OPTION_LAYOUT);
 					}
 					PageBuilder pb(layoutName, getLayoutFileName(), config_, &fontcache_);
 
@@ -2445,7 +2489,7 @@ bool RetroFE::run() {
 					std::string layoutName;
 					config_.getProperty("collections." + nextPageName + ".layout", layoutName);
 					if (layoutName.empty())
-						config_.getProperty(OPTION_LAYOUT, layoutName);
+						layoutName = config_.getString(OPTION_LAYOUT);
 
 					PageBuilder pb(layoutName, getLayoutFileName(), config_, &fontcache_);
 					bool defaultToCurrentLayout = false;
@@ -2483,8 +2527,7 @@ bool RetroFE::run() {
 				if (currentPage_->getCollectionName() == "Favorites")
 					autoPlaylist = "favorites";
 
-				bool rememberMenu = false;
-				config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+				bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 
 				auto playlistIt = lastMenuPlaylists_.find(nextPageName);
 				bool returnToRemembered = rememberMenu && playlistIt != lastMenuPlaylists_.end();
@@ -2510,8 +2553,7 @@ bool RetroFE::run() {
 				preparePageForFirstRender(currentPage_);
 				if (currentPage_->getCollectionSize() == 0)
 				{
-					bool backOnEmpty = false;
-					config_.getProperty(OPTION_BACKONEMPTY, backOnEmpty);
+					bool backOnEmpty = config_.getBool(OPTION_BACKONEMPTY, false);
 					if (backOnEmpty)
 						setState(RETROFE_BACK_MENU_EXIT);
 				}
@@ -2538,8 +2580,7 @@ bool RetroFE::run() {
 			case RETROFE_NEXT_PAGE_MENU_ENTER:
 			if (currentPage_ && currentPage_->isIdle())
 			{
-				inputClear = false;
-				config_.getProperty(OPTION_COLLECTIONINPUTCLEAR, inputClear);
+				inputClear = config_.getBool(OPTION_COLLECTIONINPUTCLEAR, false);
 				if (inputClear)
 				{
 					// Empty event queue
@@ -2638,8 +2679,7 @@ bool RetroFE::run() {
 					autoPlaylist = "favorites";
 				}
 
-				bool rememberMenu = false;
-				config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+				bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 				bool returnToRememberedPlaylist =
 					rememberMenu && lastMenuPlaylists_.find(collectionName) != lastMenuPlaylists_.end();
 				if (returnToRememberedPlaylist)
@@ -2711,8 +2751,7 @@ bool RetroFE::run() {
 			case RETROFE_COLLECTION_DOWN_SCROLL:
 			if (currentPage_->isMenuIdle())
 			{
-				std::string attractModeSkipCollection = "";
-				config_.getProperty(OPTION_ATTRACTMODESKIPCOLLECTION, attractModeSkipCollection);
+				std::string attractModeSkipCollection = config_.getString(OPTION_ATTRACTMODESKIPCOLLECTION);
 				// Check if we need to skip this collection in attract mode or if we can select it
 				if (attractMode_ && currentPage_->getSelectedItem()->name == attractModeSkipCollection)
 				{
@@ -2725,8 +2764,7 @@ bool RetroFE::run() {
 					currentPage_->setScrolling(Page::ScrollDirectionIdle); // Stop scrolling
 					nextPageItem_ = currentPage_->getSelectedItem();
 
-					bool enterOnCollection = true;
-					config_.getProperty(OPTION_ENTERONCOLLECTION, enterOnCollection);
+					bool enterOnCollection = config_.getBool(OPTION_ENTERONCOLLECTION, true);
 					if (nextPageItem_->leaf ||
 						(!attractMode_ &&
 							!enterOnCollection)) // Current selection is a game or enterOnCollection is not set
@@ -2841,8 +2879,7 @@ bool RetroFE::run() {
 					autoPlaylist = "favorites";
 				}
 
-				bool rememberMenu = false;
-				config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+				bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 				bool returnToRememberedPlaylist =
 					rememberMenu && lastMenuPlaylists_.find(collectionName) != lastMenuPlaylists_.end();
 				if (returnToRememberedPlaylist)
@@ -2891,8 +2928,7 @@ bool RetroFE::run() {
 			{
 				currentPage_->setScrolling(Page::ScrollDirectionIdle); // Stop scrolling
 				nextPageItem_ = currentPage_->getSelectedItem();
-				bool enterOnCollection = true;
-				config_.getProperty(OPTION_ENTERONCOLLECTION, enterOnCollection);
+				bool enterOnCollection = config_.getBool(OPTION_ENTERONCOLLECTION, true);
 
 				// Current selection is a game or enterOnCollection is not set
 				if (currentPage_->getSelectedItem()->leaf || !enterOnCollection)
@@ -2963,8 +2999,7 @@ bool RetroFE::run() {
 				{
 					attract_.reset();
 					// Run launchExit function when unloadSDL flag is set
-					bool unloadSDL = false;
-					config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+					bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 					if (unloadSDL)
 					{
 						launchExit(false); // <-- not user-initiated
@@ -2979,6 +3014,7 @@ bool RetroFE::run() {
 					l.LEDBlinky(4);
 					currentPage_->exitGame();
 					currentPage_->update(0.0f);
+					invalidateSecondaryMonitors(2);
 
 					primeActivePacingAfterBlockingWork();
 
@@ -3006,8 +3042,7 @@ bool RetroFE::run() {
 			case RETROFE_LAUNCH_REQUEST:
 			if (currentPage_ && currentPage_->isIdle())
 			{
-				bool unloadSDL = false;
-				config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+				bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 
 				// Capture the item once before mutating Last Played.
 				nextPageItem_ = currentPage_->getSelectedItem();
@@ -3031,10 +3066,8 @@ bool RetroFE::run() {
 
 				CollectionInfoBuilder cib(config_, *metadb_);
 
-				std::string lastPlayedSkipCollection = "";
-				int size = 0;
-				config_.getProperty(OPTION_LASTPLAYEDSKIPCOLLECTION, lastPlayedSkipCollection);
-				config_.getProperty(OPTION_LASTPLAYEDSIZE, size);
+				std::string lastPlayedSkipCollection = config_.getString(OPTION_LASTPLAYEDSKIPCOLLECTION);
+				int size = config_.getInt(OPTION_LASTPLAYEDSIZE, 0);
 
 				const bool updateLastPlayed = !PlaylistRules::collectionIsSkipped(
 					lastPlayedSkipCollection, nextPageItem_->collectionInfo->name);
@@ -3081,6 +3114,7 @@ bool RetroFE::run() {
 
 					currentPage_->exitGame();
 					currentPage_->update(0.0f);
+					invalidateSecondaryMonitors(2);
 
 					primeActivePacingAfterBlockingWork();
 
@@ -3187,8 +3221,7 @@ bool RetroFE::run() {
 				}
 
 				// Check if we should return to remembered playlist
-				bool rememberMenu = false;
-				config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+				bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 				bool returnToRememberedPlaylist = rememberMenu &&
 					lastMenuPlaylists_.find(collectionName) != lastMenuPlaylists_.end();
 
@@ -3225,8 +3258,7 @@ bool RetroFE::run() {
 			case RETROFE_BACK_MENU_ENTER:
 			if (currentPage_ && currentPage_->isIdle())
 			{
-				bool collectionInputClear = false;
-				config_.getProperty(OPTION_COLLECTIONINPUTCLEAR, collectionInputClear);
+				bool collectionInputClear = config_.getBool(OPTION_COLLECTIONINPUTCLEAR, false);
 				if (collectionInputClear)
 				{
 					// Empty event queue
@@ -3251,7 +3283,7 @@ bool RetroFE::run() {
 				config_.getProperty("collections." + collectionName + ".layout", layoutName);
 				if (layoutName == "")
 				{
-					config_.getProperty(OPTION_LAYOUT, layoutName);
+					layoutName = config_.getString(OPTION_LAYOUT);
 				}
 				PageBuilder pb(layoutName, getLayoutFileName(), config_, &fontcache_, true);
 				if (Page* page = pb.buildPage())
@@ -3365,6 +3397,7 @@ bool RetroFE::run() {
 					currentPage_->allocateGraphicsMemory();
 					preparePageForFirstRender(currentPage_);
 					currentPage_->start();
+					invalidateSecondaryMonitors(2);
 
 					primeActivePacingAfterBlockingWork();
 
@@ -3647,11 +3680,9 @@ std::string RetroFE::stateToString(RETROFE_STATE s) const {
 bool RetroFE::getAttractModeCyclePlaylist() {
 	bool attractModeCyclePlaylist = true;
 	std::string settingPrefix = "collections." + currentPage_->getCollectionName() + ".";
-	std::string firstCollection = "";
-	std::string cycleString = "";
-	config_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-	config_.getProperty(OPTION_ATTRACTMODECYCLEPLAYLIST, attractModeCyclePlaylist);
-	config_.getProperty(OPTION_CYCLEPLAYLIST, cycleString);
+	std::string firstCollection = config_.getString(OPTION_FIRSTCOLLECTION);
+	attractModeCyclePlaylist = config_.getBool(OPTION_ATTRACTMODECYCLEPLAYLIST, attractModeCyclePlaylist);
+	std::string cycleString = config_.getString(OPTION_CYCLEPLAYLIST);
 	// use the global setting as overide if firstCollection == current
 	if (cycleString == "" || firstCollection != currentPage_->getCollectionName())
 	{
@@ -3671,10 +3702,8 @@ std::vector<std::string> RetroFE::getPlaylistCycle() {
 		std::string collectionName = currentPage_->getCollectionName();
 		std::string settingPrefix = "collections." + collectionName + ".";
 
-		std::string firstCollection = "";
-		std::string cycleString = "";
-		config_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-		config_.getProperty(OPTION_CYCLEPLAYLIST, cycleString);
+		std::string firstCollection = config_.getString(OPTION_FIRSTCOLLECTION);
+		std::string cycleString = config_.getString(OPTION_CYCLEPLAYLIST);
 		// use the global setting as overide if firstCollection == current
 		if (cycleString == "" || firstCollection != collectionName)
 		{
@@ -3693,8 +3722,7 @@ std::vector<std::string> RetroFE::getPlaylistCycle() {
 // Check if we can go back a page or quite RetroFE
 bool RetroFE::back(bool& exit) {
 	bool canGoBack = false;
-	bool exitOnBack = false;
-	config_.getProperty(OPTION_EXITONFIRSTPAGEBACK, exitOnBack);
+	bool exitOnBack = config_.getBool(OPTION_EXITONFIRSTPAGEBACK, false);
 	exit = false;
 
 	if (currentPage_->getMenuDepth() <= 1 && pages_.empty())
@@ -3714,9 +3742,8 @@ bool RetroFE::isInAttractModeSkipPlaylist(std::string playlist) {
 	{
 		std::string attractModeSkipPlaylist = "";
 		std::string settingPrefix = "collections." + currentPage_->getCollectionName() + ".";
-		std::string firstCollection = "";
-		config_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-		config_.getProperty(OPTION_ATTRACTMODESKIPPLAYLIST, attractModeSkipPlaylist);
+		std::string firstCollection = config_.getString(OPTION_FIRSTCOLLECTION);
+		attractModeSkipPlaylist = config_.getString(OPTION_ATTRACTMODESKIPPLAYLIST, attractModeSkipPlaylist);
 		// use the global setting as overide if firstCollection == current
 		if (attractModeSkipPlaylist == "" || firstCollection != currentPage_->getCollectionName())
 		{
@@ -3854,8 +3881,7 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 	// Held state also catches Start pressed during an info transition.
 	if (input_.keystate(UserInput::KeyCodeQuitCombo1) && input_.keystate(UserInput::KeyCodeQuitCombo2)) {
 		attract_.reset();
-		bool controllerComboExit = false;
-		config_.getProperty(OPTION_CONTROLLERCOMBOEXIT, controllerComboExit);
+		bool controllerComboExit = config_.getBool(OPTION_CONTROLLERCOMBOEXIT, false);
 		if (controllerComboExit) {
 #ifdef WIN32
 			Utils::postMessage("MediaplayerHiddenWindow", 0x8001, 51, 0);
@@ -3864,11 +3890,9 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 		}
 	}
 
-	bool screensaver = false;
-	config_.getProperty(OPTION_SCREENSAVER, screensaver);
+	bool screensaver = config_.getBool(OPTION_SCREENSAVER, false);
 
-	bool infoExitOnScroll = false;
-	config_.getProperty(OPTION_INFOEXITONSCROLL, infoExitOnScroll);
+	bool infoExitOnScroll = config_.getBool(OPTION_INFOEXITONSCROLL, false);
 
 	// 1. Unified Activity Tracking Matrix
 	const bool userScrolling =
@@ -3888,6 +3912,16 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 		Utils::postMessage("MediaplayerHiddenWindow", 0x8001, 51, 0);
 #endif
 		return RETROFE_QUIT;
+	}
+
+	if (!screensaver) {
+		const auto& cycles = input_.layoutCycleNames();
+		for (std::size_t i = 0; i < cycles.size(); ++i) {
+			if (input_.layoutCyclePressed(i) && page->advanceLayoutCycle(cycles[i])) {
+				attract_.reset();
+				return RETROFE_IDLE;
+			}
+		}
 	}
 
 	// 3. Precise Axis Scroll Mapping (The Master / Follower Physics Bridge)
@@ -3976,8 +4010,7 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 				page->metaScroll(skipDir, page->getPlaylistName());
 			}
 			else {
-				bool cfwLetterSub = false;
-				config_.getProperty(OPTION_CFWLETTERSUB, cfwLetterSub);
+				bool cfwLetterSub = config_.getBool(OPTION_CFWLETTERSUB, false);
 				if (cfwLetterSub && page->hasSubs()) page->cfwLetterSubScroll(skipDir);
 				else page->letterScroll(skipDir);
 			}
@@ -3989,8 +4022,7 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 
 	// 7. Context-Sensitive Navigation Tree Operations
 	if (page->isIdle()) {
-		bool backOnCollection = false;
-		config_.getProperty(OPTION_BACKONCOLLECTION, backOnCollection);
+		bool backOnCollection = config_.getBool(OPTION_BACKONCOLLECTION, false);
 		RETROFE_STATE fallbackBackState = (page->getMenuDepth() == 1 || !backOnCollection) ? RETROFE_COLLECTION_UP_REQUEST : RETROFE_BACK_REQUEST;
 
 		// --- A. Kiosk Mode Unrestricted Inputs ---
@@ -4061,10 +4093,8 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 				}
 				else {
 					CollectionInfoBuilder cib(config_, *metadb_);
-					std::string lastPlayedSkipCollection = "";
-					int size = 0;
-					config_.getProperty(OPTION_LASTPLAYEDSKIPCOLLECTION, lastPlayedSkipCollection);
-					config_.getProperty(OPTION_LASTPLAYEDSIZE, size);
+					std::string lastPlayedSkipCollection = config_.getString(OPTION_LASTPLAYEDSKIPCOLLECTION);
+					int size = config_.getInt(OPTION_LASTPLAYEDSIZE, 0);
 					if (!isInAttractModeSkipPlaylist(currentPage_->getPlaylistName()) &&
 						!PlaylistRules::collectionIsSkipped(lastPlayedSkipCollection, nextPageItem_->collectionInfo->name)) {
 						cib.updateLastPlayedPlaylist(currentPage_->getCollection(), nextPageItem_, size);
@@ -4107,8 +4137,7 @@ RetroFE::RETROFE_STATE RetroFE::processUserInput(Page* page) {
 
 		if (input_.keystate(UserInput::KeyCodeSettingsCombo1) && input_.newKeyPressed(UserInput::KeyCodeSettingsCombo2)) {
 			attract_.reset();
-			bool controllerComboSettings = false;
-			config_.getProperty(OPTION_CONTROLLERCOMBOSETTINGS, controllerComboSettings);
+			bool controllerComboSettings = config_.getBool(OPTION_CONTROLLERCOMBOSETTINGS, false);
 			if (controllerComboSettings) return RETROFE_SETTINGS_REQUEST;
 		}
 
@@ -4322,7 +4351,7 @@ Page* RetroFE::loadPage(const std::string& collectionName) {
 	config_.getProperty("collections." + collectionName + ".layout", layoutName);
 	if (layoutName == "")
 	{
-		config_.getProperty(OPTION_LAYOUT, layoutName);
+		layoutName = config_.getString(OPTION_LAYOUT);
 	}
 	PageBuilder pb(layoutName, getLayoutFileName(), config_, &fontcache_);
 	Page* page = pb.buildPage(collectionName);
@@ -4343,8 +4372,7 @@ Page* RetroFE::loadPage(const std::string& collectionName) {
 
 // Load the splash page
 Page* RetroFE::loadSplashPage() {
-	std::string layoutName;
-	config_.getProperty(OPTION_LAYOUT, layoutName);
+	std::string layoutName = config_.getString(OPTION_LAYOUT);
 
 	PageBuilder pb(layoutName, "splash", config_, &fontcache_);
 	Page* page = pb.buildPage();
@@ -4363,13 +4391,24 @@ Page* RetroFE::loadSplashPage() {
 
 // Load a collection
 CollectionInfo* RetroFE::getCollection(const std::string& collectionName) {
-	bool subsSplit = false;
-	config_.getProperty(OPTION_SUBSSPLIT, subsSplit);
+	bool subsSplit = config_.getBool(OPTION_SUBSSPLIT, false);
 
 	CollectionInfoBuilder cib(config_, *metadb_);
 	CollectionInfo* collection = cib.buildCollection(collectionName);
 	collection->subsSplit = subsSplit;
 	cib.injectMetadata(collection);
+	const bool collectQrIds = config_.getBool(OPTION_GLOBALHISCORESENABLED, false);
+	std::vector<std::string> collectionQrIds;
+	auto addQrIds = [&](const CollectionInfo& loaded) {
+		if (!collectQrIds) return;
+		for (const auto* item : loaded.items) {
+			if (item && !item->iscoredId.empty()) {
+				std::vector<std::string> ids;
+				Utils::listToVector(item->iscoredId, ids, ',');
+				collectionQrIds.insert(collectionQrIds.end(), ids.begin(), ids.end());
+			}
+		}
+	};
 
 	fs::path path = Utils::combinePath(Configuration::absolutePath, "collections", collectionName);
 	if (!fs::exists(path) || !fs::is_directory(path)) {
@@ -4389,9 +4428,13 @@ CollectionInfo* RetroFE::getCollection(const std::string& collectionName) {
 			collection->addSubcollection(subcollection);
 			subcollection->subsSplit = subsSplit;
 			cib.injectMetadata(subcollection);
+			addQrIds(*subcollection);
 			collection->hasSubs = true;
 		}
 	}
+
+	addQrIds(*collection);
+	if (!collectionQrIds.empty()) GlobalHiScores::getInstance().registerCollectionQrIds(collectionQrIds);
 
 	// sort a collection's items
 	bool menuSort = true;
@@ -4450,11 +4493,8 @@ CollectionInfo* RetroFE::getCollection(const std::string& collectionName) {
 		Utils::combinePath(Configuration::absolutePath, "collections", collectionName, "info"));
 
 	// Remove parenthesis and brackets, if so configured
-	bool showParenthesis = true;
-	bool showSquareBrackets = true;
-
-	(void)config_.getProperty(OPTION_SHOWPARENTHESIS, showParenthesis);
-	(void)config_.getProperty(OPTION_SHOWSQUAREBRACKETS, showSquareBrackets);
+	bool showParenthesis = config_.getBool(OPTION_SHOWPARENTHESIS, true);
+	bool showSquareBrackets = config_.getBool(OPTION_SHOWSQUAREBRACKETS, true);
 
 	cleanPlaylistTitles(collection->playlists, showParenthesis, showSquareBrackets);
 
@@ -4515,8 +4555,7 @@ void RetroFE::saveRetroFEState() const {
 
 std::string RetroFE::getLayoutFileName() {
 	std::string layoutName = "layout";
-	std::string randomLayoutNames;
-	config_.getProperty(OPTION_RANDOMLAYOUT, randomLayoutNames);
+	std::string randomLayoutNames = config_.getString(OPTION_RANDOMLAYOUT);
 	if (randomLayoutNames != "")
 	{
 		LOG_INFO("RetroFE", "Choosing random layout from: " + randomLayoutNames);

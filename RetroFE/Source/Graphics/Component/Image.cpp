@@ -150,6 +150,95 @@ Image::AsyncIOState& Image::asyncIOState() {
     return state;
 }
 
+namespace {
+
+// Inspect decoded surface alpha/color on the background worker so opaque
+// full-screen assets can bypass framebuffer blending and cull covered layers.
+void analyzeSurfaceOpacity(SDL_Surface* s, bool& outOpaque, bool& outSolidBlack) {
+    outOpaque = false;
+    outSolidBlack = false;
+    if (!s || s->w <= 0 || s->h <= 0 || SDL_SurfaceHasColorKey(s)) {
+        return;
+    }
+
+    if (SDL_ISPIXELFORMAT_INDEXED(s->format)) {
+        SDL_Palette* pal = SDL_GetSurfacePalette(s);
+        if (!pal || pal->ncolors <= 0 || !pal->colors) {
+            return;
+        }
+        bool allOpaque = true;
+        bool allBlack = true;
+        for (int i = 0; i < pal->ncolors; ++i) {
+            if (pal->colors[i].a != 255) {
+                allOpaque = false;
+                break;
+            }
+            if (pal->colors[i].r != 0 || pal->colors[i].g != 0 || pal->colors[i].b != 0) {
+                allBlack = false;
+            }
+        }
+        outOpaque = allOpaque;
+        outSolidBlack = allOpaque && allBlack;
+        return;
+    }
+
+    if (!SDL_ISPIXELFORMAT_ALPHA(s->format)) {
+        outOpaque = true;
+        if (static_cast<int64_t>(s->w) * s->h <= 4096) {
+            bool allBlack = true;
+            for (int y = 0; y < s->h && allBlack; ++y) {
+                for (int x = 0; x < s->w; ++x) {
+                    Uint8 r = 0, g = 0, b = 0, a = 0;
+                    if (!SDL_ReadSurfacePixel(s, x, y, &r, &g, &b, &a) || r != 0 || g != 0 || b != 0) {
+                        allBlack = false;
+                        break;
+                    }
+                }
+            }
+            outSolidBlack = allBlack;
+        }
+        return;
+    }
+
+    // Alpha-capable surface: fast-fail on corners + center before scanning small surfaces.
+    const int probes[5][2] = {
+        {0, 0},
+        {s->w - 1, 0},
+        {0, s->h - 1},
+        {s->w - 1, s->h - 1},
+        {s->w / 2, s->h / 2}
+    };
+    for (const auto& p : probes) {
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        if (!SDL_ReadSurfacePixel(s, p[0], p[1], &r, &g, &b, &a) || a != 255) {
+            return;
+        }
+    }
+
+    if (static_cast<int64_t>(s->w) * s->h > 262144) {
+        return;
+    }
+
+    bool allBlack = true;
+    for (int y = 0; y < s->h; ++y) {
+        for (int x = 0; x < s->w; ++x) {
+            Uint8 r = 0, g = 0, b = 0, a = 0;
+            if (!SDL_ReadSurfacePixel(s, x, y, &r, &g, &b, &a) || a != 255) {
+                outOpaque = false;
+                outSolidBlack = false;
+                return;
+            }
+            if (r != 0 || g != 0 || b != 0) {
+                allBlack = false;
+            }
+        }
+    }
+    outOpaque = true;
+    outSolidBlack = allBlack;
+}
+
+} // namespace
+
 Image::AsyncLoadResult Image::decodeImage(SDL_IOStream* stream) {
     AsyncLoadResult result;
     if (!stream) return result;
@@ -174,6 +263,7 @@ Image::AsyncLoadResult Image::decodeImage(SDL_IOStream* stream) {
             if (result.staticSurface) {
                 result.w = result.staticSurface->w;
                 result.h = result.staticSurface->h;
+                analyzeSurfaceOpacity(result.staticSurface.get(), result.isOpaque, result.isSolidBlack);
                 result.success = true;
             }
         }
@@ -242,6 +332,7 @@ Image::~Image() {
 
 // -------------------- Async Logic --------------------
 void Image::allocateGraphicsMemory() {
+    if (page.isGraphicsSuspended(baseViewInfo.Monitor)) return;
 	// If we are already loading or ready, don't restart unless recycleAsImage set us to Unloaded
 	if (status_ != LoadStatus::Unloaded) return;
 	ensureCacheReserved();
@@ -375,6 +466,8 @@ void Image::finalizeLoad() {
 	texture_ = newTexture;
 	animatedSurfaces_ = res.animatedSurfaces;
 	frameDelays_ = res.frameDelays;
+	isOpaque_ = res.isOpaque;
+	isSolidBlack_ = res.isSolidBlack;
 	baseViewInfo.ImageWidth = (float)res.w;
 	baseViewInfo.ImageHeight = (float)res.h;
 
@@ -390,7 +483,7 @@ void Image::finalizeLoad() {
 
 	// Update Cache Status
 	if (useTextureCaching_) {
-		CachedImage ci = { texture_, animatedSurfaces_, frameDelays_, res.w, res.h };
+		CachedImage ci = { texture_, animatedSurfaces_, frameDelays_, res.w, res.h, res.isOpaque, res.isSolidBlack };
 		CachedImage existing;
 		bool inserted = false;
 
@@ -446,6 +539,8 @@ bool Image::applyCachedImage(const CachedImage& cached) {
 	if (cached.texture) {
 		texture_ = cached.texture;
 		isUsingCachedStaticTexture_ = true;
+		isOpaque_ = cached.isOpaque;
+		isSolidBlack_ = cached.isSolidBlack;
 	}
 	else if (!cached.animatedSurfaces.empty()) {
 		animatedSurfaces_ = cached.animatedSurfaces;
@@ -539,7 +634,14 @@ void Image::draw() {
 	SDL_Texture* target = animatedTexture_ ? animatedTexture_ : texture_;
 	if (!target) return;
 
-	SDL_SetTextureBlendMode(target, baseViewInfo.Additive ? SDL_BLENDMODE_ADD : SDL_BLENDMODE_BLEND);
+	SDL_BlendMode mode = SDL_BLENDMODE_BLEND;
+	if (baseViewInfo.Additive) {
+		mode = SDL_BLENDMODE_ADD;
+	}
+	else if (!animatedTexture_ && isOpaque_ && baseViewInfo.Alpha >= 1.0f && !baseViewInfo.hasReflection) {
+		mode = SDL_BLENDMODE_NONE;
+	}
+	SDL_SetTextureBlendMode(target, mode);
 
 	SDL_FRect rect{
 		baseViewInfo.XRelativeToOrigin(),
@@ -575,6 +677,8 @@ void Image::releaseLocalImageAssets() {
 	animatedSurfaces_.clear();
 	frameDelays_.clear();
 	isUsingCachedStaticTexture_ = isUsingCachedSurfaces_ = false;
+	isOpaque_ = false;
+	isSolidBlack_ = false;
 	resetAnimationState();
 }
 
@@ -623,6 +727,26 @@ void Image::primeAnimatedTextureIfNeeded() {
 	}
 }
 
+
+void Image::cleanupTextureCache(int monitor) {
+    std::scoped_lock lock(g_ImageTextureCacheMutex, g_ImageLoadTaskMutex);
+    size_t removed = 0;
+    for (auto it = textureCache_.begin(); it != textureCache_.end();) {
+        if (it->first.monitor != monitor) { ++it; continue; }
+        if (it->second.texture) SDL_DestroyTexture(it->second.texture);
+        it = textureCache_.erase(it);
+        ++removed;
+    }
+    // Paths and in-flight decodes can be shared with another monitor.
+    // Only expired weak entries are disposable here.
+    for (auto it = loadingTasks_.begin(); it != loadingTasks_.end();) {
+        if (it->second.expired()) it = loadingTasks_.erase(it);
+        else ++it;
+    }
+    LOG_INFO("Image", "Released monitor " + std::to_string(monitor) +
+        " cache entries: " + std::to_string(removed));
+}
+
 void Image::cleanupTextureCache() {
 	std::scoped_lock lock(g_ImageTextureCacheMutex, g_ImageLoadTaskMutex);
 	for (auto& [key, entry] : textureCache_) {
@@ -662,3 +786,36 @@ bool Image::recycleAsImage(const std::string& newFilePath, const std::string& ne
 }
 
 std::string_view Image::filePath() { return file_; }
+
+bool Image::isOpaqueFullLayoutCover(int layoutW, int layoutH) const {
+	return status_ == LoadStatus::Ready &&
+		texture_ != nullptr &&
+		!animatedTexture_ &&
+		isOpaque_ &&
+		!baseViewInfo.hasReflection &&
+		coversFullLayout(baseViewInfo, layoutW, layoutH);
+}
+
+bool Image::isSolidBlackFullLayoutCover(int layoutW, int layoutH) const {
+	return isSolidBlack_ && isOpaqueFullLayoutCover(layoutW, layoutH);
+}
+
+bool Image::appendRenderState(uint64_t& hash) const {
+	if (quantizeAlpha8(baseViewInfo.Alpha) == 0 && quantizeAlpha8(baseViewInfo.BackgroundAlpha) == 0) {
+		hashMixU64(hash, 0x494d475f484944ULL); // hidden Image
+		hashMixU64(hash, static_cast<uint64_t>(baseViewInfo.Layer));
+		return true;
+	}
+	if (animatedTexture_ || !animatedSurfaces_.empty() || status_ == LoadStatus::Loading) {
+		return false;
+	}
+	hashMixU64(hash, 1ULL);
+	hashMixU64(hash, static_cast<uint64_t>(status_));
+	hashMixU64(hash, reinterpret_cast<uintptr_t>(texture_));
+	hashMixU64(hash, static_cast<uint64_t>(texture_ ? texture_->w : 0));
+	hashMixU64(hash, static_cast<uint64_t>(texture_ ? texture_->h : 0));
+	hashMixU64(hash, isOpaque_ ? 1ULL : 0ULL);
+	hashMixU64(hash, isSolidBlack_ ? 1ULL : 0ULL);
+	hashCommonViewInfo(hash, baseViewInfo);
+	return true;
+}

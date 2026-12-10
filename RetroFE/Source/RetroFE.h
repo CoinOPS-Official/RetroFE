@@ -26,6 +26,7 @@
 #include "Video/VideoFactory.h"
 #include "Video/GStreamerVideo.h"
 #include "Sound/MusicPlayer.h"
+#include "Utility/PerformanceMonitor.h"
 #include <SDL3/SDL.h>
 #include "Control/Restrictor/Restrictor.h"
 #include <SDL3_ttf/SDL_ttf.h>
@@ -58,6 +59,7 @@ public:
     void waitForAsyncAssets();
     void preparePageForFirstRender(Page* page, int maxPasses = 5);
     bool     run( );
+    bool startupFailed() const { return initializeError.load(); }
     void     freeGraphicsMemory( );
     void     allocateGraphicsMemory( );
     void     launchEnter( );
@@ -93,10 +95,12 @@ private:
     TTF_Font* debugFont_ = nullptr;
     TextEngineAtlas* debugTextAtlas_ = nullptr;
     int fpsOverlayH_ = 0;
+    float fpsOverlayScale_ = 1.0f;
     std::string lastOverlayText_ = "";
     std::string lastStatsOverlayText_ = "";
 
     bool showFps_ = false;
+    PerformanceMonitor performanceMonitor_;
 
     enum RETROFE_STATE {
         RETROFE_IDLE,
@@ -180,6 +184,7 @@ private:
     std::string stateToString(RETROFE_STATE s) const;
 
     void            render();
+    void            invalidateSecondaryMonitors(int frames = 2);
     bool            back( bool &exit );
     bool isStandalonePlaylist(std::string playlist);
     bool isInAttractModeSkipPlaylist(std::string playlist);
@@ -209,6 +214,7 @@ private:
     MetadataDatabase  *metadb_;
     UserInput          input_;
     Page              *currentPage_;
+    std::vector<Page*> launchSuspendedPages_;
     MusicPlayer* musicPlayer_;
     std::unique_ptr<IRestrictor> restrictor_;
     
@@ -240,6 +246,13 @@ private:
     std::vector<std::string> cycleVector_;
     std::filesystem::file_time_type lastHiFileModifiedTime_{};
     std::map<UserInput::KeyCode_E, float> nextRepeatTime_;
+    std::vector<uint64_t> lastSecondaryRenderHash_;
+    std::vector<bool> secondaryRenderHashValid_;
+    std::vector<int> secondaryForceRedrawFrames_;
+    Page* lastRenderedPage_ = nullptr;
+    bool disableSecondarySkip_ = false;
+    bool waylandGlMultiScreenVsync_ = false;
+    bool waylandGlSwapIntervalZero_ = false;
 
     const float KEY_REPEAT_INITIAL_DELAY = 0.4f; // How long to wait before the first repeat
     const float KEY_REPEAT_RATE = 0.1f;          // How quickly to repeat after the first one

@@ -20,6 +20,9 @@
 #include "Video/VulkanVideoInterop.h"
 #endif
 #include "Video/VideoFactory.h"
+#ifdef RETROFE_HAVE_FFMPEG
+#include "Video/FFmpegVideo.h"
+#endif
 #ifdef RETROFE_HAVE_D3D12
 #include "Video/D3D12VideoInterop.h"
 #endif
@@ -51,6 +54,7 @@ int                         SDL::numScreens_ = 1;
 int                         SDL::numDisplays_ = 1;
 int                         SDL::screenCount_;
 SDL::LayoutScaleMode SDL::layoutScaleMode_ = SDL::LayoutScaleMode::Stretch;
+std::vector<SDL::LayoutScaleMode> SDL::layoutScaleModes_;
 
 static bool configureFullscreen(
     SDL_Window* window,
@@ -145,8 +149,7 @@ bool SDL::initialize(Configuration& config) {
     int audioRate = 48000;
     int audioChannels = 2;
     bool hideMouse = false;
-    std::string SDLRenderDriver;
-    config.getProperty(OPTION_SDLRENDERDRIVER, SDLRenderDriver);
+    std::string SDLRenderDriver = config.getString(OPTION_SDLRENDERDRIVER);
 
 #ifdef __linux__
     // GLES can use GLX on X11/Xwayland, but DMA-BUF import needs EGL.
@@ -268,8 +271,7 @@ bool SDL::initialize(Configuration& config) {
         );
     }
 
-    std::string ScaleQuality = "1";
-    config.getProperty(OPTION_SCALEQUALITY, ScaleQuality);
+    std::string ScaleQuality = config.getString(OPTION_SCALEQUALITY, "1");
 
     // SDL3 selects texture filtering per renderer/texture;
     // batching is automatic.
@@ -278,11 +280,7 @@ bool SDL::initialize(Configuration& config) {
         ? SDL_SCALEMODE_NEAREST
         : SDL_SCALEMODE_LINEAR;
 
-    std::string layoutScaleModeString = "stretch";
-    config.getProperty(
-        OPTION_LAYOUTSCALEMODE,
-        layoutScaleModeString
-    );
+    std::string layoutScaleModeString = config.getString(OPTION_LAYOUTSCALEMODE, "stretch");
 
     std::transform(
         layoutScaleModeString.begin(),
@@ -348,15 +346,10 @@ bool SDL::initialize(Configuration& config) {
     // Configuration for hardware/video/audio
     // ---------------------------------------------------------
 
-    bool HardwareVideoAccel = false;
-    config.getProperty(
-        OPTION_HARDWAREVIDEOACCEL,
-        HardwareVideoAccel
-    );
+    bool HardwareVideoAccel = config.getBool(OPTION_HARDWAREVIDEOACCEL, false);
 
     Configuration::HardwareVideoAccel = HardwareVideoAccel;
-    std::string videoBackend = "gstreamer";
-    config.getProperty("VideoBackend", videoBackend);
+    std::string videoBackend = config.getString(OPTION_VIDEOBACKEND, "gstreamer");
     if (!VideoFactory::setBackend(videoBackend)) return false;
 
     // Hardware video shares the D3D11 device with
@@ -366,27 +359,15 @@ bool SDL::initialize(Configuration& config) {
         "1"
     );
 
-    int AvdecMaxThreads = 2;
-    config.getProperty(
-        OPTION_AVDECMAXTHREADS,
-        AvdecMaxThreads
-    );
+    int AvdecMaxThreads = config.getInt(OPTION_AVDECMAXTHREADS, 2);
 
     Configuration::AvdecMaxThreads = AvdecMaxThreads;
 
-    int AvdecThreadType = 2;
-    config.getProperty(
-        OPTION_AVDECTHREADTYPE,
-        AvdecThreadType
-    );
+    int AvdecThreadType = config.getInt(OPTION_AVDECTHREADTYPE, 2);
 
     Configuration::AvdecThreadType = AvdecThreadType;
 
-    bool MuteVideo = false;
-    config.getProperty(
-        OPTION_MUTEVIDEO,
-        MuteVideo
-    );
+    bool MuteVideo = config.getBool(OPTION_MUTEVIDEO, false);
 
     Configuration::MuteVideo = MuteVideo;
 
@@ -590,6 +571,27 @@ bool SDL::initialize(Configuration& config) {
     screenCount_ =
         static_cast<int>(screenOrder.size());
 
+    // Numbered keys use logical layout monitors, following screenOrder.
+    // An absent/invalid override inherits the existing global setting.
+    layoutScaleModes_.assign(screenCount_, layoutScaleMode_);
+    for (int monitor = 0; monitor < screenCount_; ++monitor) {
+        std::string value;
+        const std::string key = std::string(OPTION_LAYOUTSCALEMODE) + std::to_string(monitor);
+        if (!config.getProperty(key, value) || value.empty()) continue;
+        std::transform(value.begin(), value.end(), value.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (value == "fit") layoutScaleModes_[monitor] = LayoutScaleMode::Fit;
+        else if (value == "fill") layoutScaleModes_[monitor] = LayoutScaleMode::Fill;
+        else if (value == "stretch") layoutScaleModes_[monitor] = LayoutScaleMode::Stretch;
+        else {
+            LOG_WARNING("SDL", "Invalid " + key + " '" + value +
+                "'; inheriting global layoutScaleMode.");
+            continue;
+        }
+        LOG_INFO("SDL", key + ": " + value);
+    }
+
+
     LOG_INFO(
         "SDL",
         "Number of displays found: " +
@@ -605,6 +607,10 @@ bool SDL::initialize(Configuration& config) {
     // ---------------------------------------------------------
     // Per-screen initialization
     // ---------------------------------------------------------
+
+    const char* currentDriver = SDL_GetCurrentVideoDriver();
+    const bool isWaylandDriver = (currentDriver && std::string(currentDriver) == "wayland");
+    bool primaryVsyncActive = false;
 
     for (int logicalScreen = 0;
         logicalScreen < screenCount_;
@@ -882,12 +888,7 @@ bool SDL::initialize(Configuration& config) {
 
         fullscreen_.push_back(fullscreen);
 
-        int rotation = 0;
-
-        config.getProperty(
-            OPTION_ROTATION + screenIndex,
-            rotation
-        );
+        int rotation = config.getInt(OPTION_ROTATION + screenIndex, 0);
 
         LOG_INFO(
             "Configuration",
@@ -900,12 +901,7 @@ bool SDL::initialize(Configuration& config) {
 
         rotation_.push_back(rotation);
 
-        bool mirror = false;
-
-        config.getProperty(
-            OPTION_MIRROR + screenIndex,
-            mirror
-        );
+        bool mirror = config.getBool(OPTION_MIRROR + screenIndex, false);
 
         if (mirror) {
             LOG_INFO(
@@ -954,8 +950,10 @@ bool SDL::initialize(Configuration& config) {
             const SDL_PropertiesID props =
                 SDL_CreateProperties();
 
-            if (!props)
+            if (!props) {
+                LOG_ERROR("SDL", "Cannot create window properties for screen " + screenIndex + ": " + SDL_GetError());
                 return false;
+            }
 
             const bool configured =
                 SDL_SetStringProperty(
@@ -1089,11 +1087,7 @@ bool SDL::initialize(Configuration& config) {
         // Renderer
         // -----------------------------------------------------
 
-        bool vSync = false;
-        config.getProperty(
-            OPTION_VSYNC,
-            vSync
-        );
+        bool vSync = config.getBool(OPTION_VSYNC, false);
 
         if (!renderer_[logicalScreen])
         {
@@ -1128,16 +1122,16 @@ bool SDL::initialize(Configuration& config) {
         }
         else
         {
-#ifdef RETROFE_HAVE_GST_GL
-            const char* backendName =
+            const char* backend =
                 SDL_GetRendererName(
                     renderer_[logicalScreen]
                 );
 
-            if (backendName &&
+#ifdef RETROFE_HAVE_GST_GL
+            if (backend &&
                 (
-                    std::string(backendName) == "opengl" ||
-                    std::string(backendName) == "opengles2"
+                    std::string(backend) == "opengl" ||
+                    std::string(backend) == "opengles2"
                     ))
             {
                 SDL_SetPointerProperty(
@@ -1150,14 +1144,34 @@ bool SDL::initialize(Configuration& config) {
             }
 #endif
 
+            const bool isWaylandGl = isWaylandDriver && backend &&
+                (std::string(backend) == "opengles2" || std::string(backend) == "opengl");
+            const int targetVsync =
+                (logicalScreen > 0 && primaryVsyncActive && !isWaylandGl)
+                ? 0
+                : (vSync ? 1 : 0);
+
             if (!SDL_SetRenderVSync(
                 renderer_[logicalScreen],
-                vSync ? 1 : 0))
+                targetVsync))
             {
                 LOG_WARNING(
                     "SDL",
                     "Unable to set renderer vsync: " +
                     std::string(SDL_GetError())
+                );
+            }
+            else if (logicalScreen == 0 && targetVsync != 0)
+            {
+                primaryVsyncActive = true;
+            }
+            else if (logicalScreen > 0 && vSync && primaryVsyncActive && !isWaylandGl)
+            {
+                LOG_INFO(
+                    "SDL",
+                    "Secondary renderer " +
+                    screenIndex +
+                    " VSync disabled (paced by primary display)"
                 );
             }
 
@@ -1174,17 +1188,13 @@ bool SDL::initialize(Configuration& config) {
                 &windowWidth_[logicalScreen],
                 &windowHeight_[logicalScreen]))
             {
+                LOG_ERROR("SDL", "Cannot query renderer output size for screen " + screenIndex + ": " + SDL_GetError());
                 return false;
             }
 
             // -------------------------------------------------
             // Renderer logging / backend-specific settings
             // -------------------------------------------------
-
-            const char* backend =
-                SDL_GetRendererName(
-                    renderer_[logicalScreen]
-                );
 
             if (backend) {
                 LOG_INFO(
@@ -1223,9 +1233,13 @@ bool SDL::initialize(Configuration& config) {
                     }
                 }
 
-                int interval = vSync ? 1 : 0;
+                int interval =
+                    (logicalScreen > 0 && primaryVsyncActive && !isWaylandGl)
+                    ? 0
+                    : (vSync ? 1 : 0);
 
                 if (std::string(backend) == "opengl" &&
+                    !(logicalScreen > 0 && primaryVsyncActive && !isWaylandGl) &&
                     config.getProperty(
                         OPTION_GLSWAPINTERVAL,
                         interval))
@@ -1240,6 +1254,10 @@ bool SDL::initialize(Configuration& config) {
                             "swap interval: " +
                             std::string(SDL_GetError())
                         );
+                    }
+                    else if (logicalScreen == 0)
+                    {
+                        primaryVsyncActive = (interval != 0);
                     }
                 }
             }
@@ -1268,6 +1286,9 @@ bool SDL::initialize(Configuration& config) {
 // Deinitialize SDL
 bool SDL::deInitialize(bool fullShutdown) { // The 'fullShutdown' parameter is key
 	LOG_INFO("SDL", "DeInitializing");
+#ifdef RETROFE_HAVE_FFMPEG
+    FFmpegVideo::waitForRetirements();
+#endif
 
 	// Step 1: Always destroy windows and renderers, as they are part of the video subsystem.
 	if (!window_.empty() && window_[0])
@@ -1320,6 +1341,7 @@ bool SDL::deInitialize(bool fullShutdown) { // The 'fullShutdown' parameter is k
 		SDL_QuitSubSystem(SDL_INIT_VIDEO);
 	}
 
+	layoutScaleModes_.clear();
 	displayRefresh_.clear();
 	screenCount_ = 0;
 	numScreens_ = 0;
@@ -1367,7 +1389,9 @@ void SDL::drawFitBars(
 	int layoutWidth,
 	int layoutHeight) {
 	// Stretch and Fill have no letterbox/pillarbox area.
-	if (layoutScaleMode_ != LayoutScaleMode::Fit) {
+	const auto mode = monitor >= 0 && monitor < static_cast<int>(layoutScaleModes_.size())
+        ? layoutScaleModes_[monitor] : layoutScaleMode_;
+	if (mode != LayoutScaleMode::Fit) {
 		return;
 	}
 
@@ -1664,7 +1688,9 @@ bool SDL::renderCopyFImpl(GeometryBatch* batch, SDL_Texture* texture, float alph
     const int rot = rotation_[m] & 3;
     const bool mir = mirror_[m];
     const bool fs = fullscreen_[m];
-    const int modeKey = static_cast<int>(layoutScaleMode_);
+    const auto mode = m >= 0 && m < static_cast<int>(layoutScaleModes_.size())
+        ? layoutScaleModes_[m] : layoutScaleMode_;
+    const int modeKey = static_cast<int>(mode);
 
     if (outW <= 0 || outH <= 0) {
         return true;
@@ -1710,7 +1736,7 @@ bool SDL::renderCopyFImpl(GeometryBatch* batch, SDL_Texture* texture, float alph
             sc.scaleY = candidateScaleY * 0.5f;
         }
         else {
-            switch (layoutScaleMode_) {
+            switch (mode) {
                 case LayoutScaleMode::Fit: {
                     const float scale =
                         std::min(candidateScaleX, candidateScaleY);
@@ -2646,6 +2672,11 @@ void SDL::invalidateVideoRendererFlush(SDL_Renderer* renderer) {
 
 bool SDL::startVideoFrame(SDL_Renderer* renderer) {
     if (!renderer) return false;
+#ifdef RETROFE_HAVE_FFMPEG
+    // Spread renderer cleanup over frames rather than deleting a whole playlist
+    // at once. This never waits for decoder threads.
+    FFmpegVideo::collectRetired();
+#endif
     invalidateVideoRendererFlush(renderer);
 #ifdef RETROFE_HAVE_GST_VULKAN
     VulkanVideoInterop::startFrame(renderer);

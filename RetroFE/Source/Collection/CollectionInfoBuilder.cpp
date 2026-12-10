@@ -578,8 +578,7 @@ void CollectionInfoBuilder::addPlaylists(CollectionInfo *info)
     loadPlaylistItems(info, &playlistItems, path);
 
     // find and load favorites from global playlist if enabled
-    bool globalFavLast = false;
-    (void)conf_.getProperty(OPTION_GLOBALFAVLAST, globalFavLast);
+    bool globalFavLast = conf_.getBool(OPTION_GLOBALFAVLAST, false);
     if (globalFavLast) {
         std::map<std::string, Item*> tmpPlaylistItems;
         // don't use collection's playlist
@@ -593,6 +592,13 @@ void CollectionInfoBuilder::addPlaylists(CollectionInfo *info)
         }
     }
 
+    info->configureFavoritesFilter();
+    const auto favoriteMenu = playlistItems.find("favorites");
+    if (favoriteMenu != playlistItems.end() && info->playlists["favorites"]->empty()) {
+        delete favoriteMenu->second;
+        playlistItems.erase(favoriteMenu);
+    }
+
     // no playlists found, done
     if (!playlistItems.size()) {
         return;
@@ -601,10 +607,8 @@ void CollectionInfoBuilder::addPlaylists(CollectionInfo *info)
     // if cyclePlaylist then order playlist menu items by that
     // get playlist cycle
     std::string settingPrefix = "collections." + info->name + ".";
-    std::string cycleString;
-    std::string firstCollection = "";
-    conf_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-    conf_.getProperty(OPTION_CYCLEPLAYLIST, cycleString);
+    std::string cycleString = conf_.getString(OPTION_CYCLEPLAYLIST);
+    std::string firstCollection = conf_.getString(OPTION_FIRSTCOLLECTION);
     // use the global setting as overide if firstCollection == current
     if (cycleString == "" || firstCollection != info->name) {
         // check if collection has different setting
@@ -652,10 +656,8 @@ void CollectionInfoBuilder::loadPlaylistItems(CollectionInfo* info, std::map<std
 
     // Get playlist cycle
     std::string settingPrefix = "collections." + info->name + ".";
-    std::string cycleString;
-    std::string firstCollection = "";
-    conf_.getProperty(OPTION_FIRSTCOLLECTION, firstCollection);
-    conf_.getProperty(OPTION_CYCLEPLAYLIST, cycleString);
+    std::string cycleString = conf_.getString(OPTION_CYCLEPLAYLIST);
+    std::string firstCollection = conf_.getString(OPTION_FIRSTCOLLECTION);
 
     if (cycleString.empty() || firstCollection != info->name) {
         if (conf_.propertyExists(settingPrefix + OPTION_CYCLEPLAYLIST)) {
@@ -673,6 +675,12 @@ void CollectionInfoBuilder::loadPlaylistItems(CollectionInfo* info, std::map<std
         info->playlists["favorites"] = new std::vector<Item*>();
         return;
     }
+
+    std::string favoriteSources;
+    conf_.getProperty("collections." + info->name + ".favoritesFilterPlaylists", favoriteSources);
+    std::vector<std::string> filterSources;
+    Utils::listToVector(favoriteSources, filterSources, ',');
+    for (auto& id : filterSources) id = Configuration::trimEnds(id);
 
     // Preserve the first matching item and collection order for wildcard entries.
     std::unordered_map<std::string, std::unordered_map<std::string, Item*>> byName;
@@ -697,7 +705,9 @@ void CollectionInfoBuilder::loadPlaylistItems(CollectionInfo* info, std::map<std
 
             if (start != std::string::npos && file.compare(start, comparator.length(), comparator) == 0) {
                 // Check if basename is in cycleVector
-                if (!cycleVector.empty() && std::find(cycleVector.begin(), cycleVector.end(), basename) == cycleVector.end()) {
+                const bool inCycle = cycleVector.empty() || std::find(cycleVector.begin(), cycleVector.end(), basename) != cycleVector.end();
+                const bool filterSource = std::find(filterSources.begin(), filterSources.end(), basename) != filterSources.end();
+                if (!inCycle && !filterSource && !(basename == "favorites" && !favoriteSources.empty())) {
                     LOG_INFO("RetroFE", "Skipping playlist: " + basename + ", not in cyclePlaylist");
                     continue;
                 }
@@ -749,7 +759,7 @@ void CollectionInfoBuilder::loadPlaylistItems(CollectionInfo* info, std::map<std
                             append(found->second);
                     }
                 }
-                if (info->playlists[basename]->size()) {
+                if (info->playlists[basename]->size() && inCycle) {
                     playlistItems->insert({ basename, playlistItem });
                 }
                 else {
@@ -769,8 +779,7 @@ void CollectionInfoBuilder::updateLastPlayedPlaylist(CollectionInfo* info, Item*
     // --- Step 1: Basic Setup and Playlist Logic (Unchanged) ---
 
     std::string playlistCollectionName = info->name;
-    bool globalFavLast = false;
-    conf_.getProperty(OPTION_GLOBALFAVLAST, globalFavLast);
+    bool globalFavLast = conf_.getBool(OPTION_GLOBALFAVLAST, false);
     if (globalFavLast) {
         playlistCollectionName = "Favorites";
     }
@@ -863,9 +872,7 @@ void CollectionInfoBuilder::updateLastPlayedPlaylist(CollectionInfo* info, Item*
     }
 
     // --- Step 3: Configurable Sorting
-    std::string lastPlayedSortMode = "time";
-    conf_.getProperty(OPTION_LASTPLAYEDSORTTYPE, lastPlayedSortMode);
-    std::string sortType = (lastPlayedSortMode == "time") ? "lastplayed" : "";
+    std::string sortType = (conf_.getString(OPTION_LASTPLAYEDSORTTYPE, "time") == "time") ? "lastplayed" : "";
     sortItemsByKeys(*info->playlists["lastplayed"], sortType, true, true);
 
     AddToPlayCount(item);

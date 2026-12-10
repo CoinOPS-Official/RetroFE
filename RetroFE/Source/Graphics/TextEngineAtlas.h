@@ -5,6 +5,7 @@
 #include <SDL3_ttf/SDL_textengine.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <list>
@@ -41,6 +42,8 @@ public:
     TextEngineAtlas(const TextEngineAtlas&) = delete;
     TextEngineAtlas& operator=(const TextEngineAtlas&) = delete;
 
+    uint64_t atlasGeneration() const { return atlasGeneration_; }
+
     bool measure(const std::string& string, float scale, float& width,
         bool ensureDownscaledFillGap = false, float letterSpacing = 0.f) {
         if (!std::isfinite(letterSpacing)) return SDL_SetError("Invalid letter spacing");
@@ -53,9 +56,15 @@ public:
             if (!prepareFillGapOffsets(cached, scale, letterSpacing,
                 ensureDownscaledFillGap && scale < 1.f)) return false;
             width = 0.f;
-            for (size_t line = 0; line < cached->lineWidths.size(); ++line)
-                width = std::max(width, cached->lineWidths[line] * scale +
-                    cached->lineFillGapOffsets[line]);
+            if (cached->fillGapOffsetsZero) {
+                for (const auto& gl : cached->gapLines) {
+                    width = std::max(width, gl.width * scale);
+                }
+            } else {
+                for (size_t line = 0; line < cached->lineWidths.size(); ++line)
+                    width = std::max(width, cached->lineWidths[line] * scale +
+                        cached->lineFillGapOffsets[line]);
+            }
             width += outlineWidth;
         }
         return true;
@@ -123,11 +132,26 @@ public:
             ensureDownscaledFillGap, letterSpacing);
     }
 
+    bool append(GeometryBatch& outlineBatch, GeometryBatch& fillBatch,
+        const std::string& string, float x, float y, float scale, SDL_Color color,
+        bool ensureDownscaledFillGap = false, float letterSpacing = 0.f) {
+        return appendImpl(&outlineBatch, &fillBatch, string, x, y, scale, color, nullptr, 0, 0, nullptr,
+            ensureDownscaledFillGap, letterSpacing);
+    }
+
     bool drawTransformed(const std::string& string, float x, float y, float scale,
         SDL_Color color, const ViewInfo& view, int layoutWidth, int layoutHeight,
         const SDL_FRect* clip = nullptr, bool ensureDownscaledFillGap = false) {
         return drawImpl(string, x, y, scale, color, &view, layoutWidth, layoutHeight, clip,
             ensureDownscaledFillGap, view.LetterSpacing);
+    }
+
+    bool appendTransformed(GeometryBatch& outlineBatch, GeometryBatch& fillBatch,
+        const std::string& string, float x, float y, float scale,
+        SDL_Color color, const ViewInfo& view, int layoutWidth, int layoutHeight,
+        const SDL_FRect* clip = nullptr, bool ensureDownscaledFillGap = false) {
+        return appendImpl(&outlineBatch, &fillBatch, string, x, y, scale, color,
+            &view, layoutWidth, layoutHeight, clip, ensureDownscaledFillGap, view.LetterSpacing);
     }
 
 private:
@@ -148,16 +172,32 @@ private:
     bool drawImpl(const std::string& string, float x, float y, float scale,
         SDL_Color color, const ViewInfo* view, int layoutWidth, int layoutHeight,
         const SDL_FRect* clip, bool ensureDownscaledFillGap, float letterSpacing) {
+        GeometryBatch localBatch;
+        if (!appendImpl(&localBatch, &localBatch, string, x, y, scale, color,
+                view, layoutWidth, layoutHeight, clip, ensureDownscaledFillGap, letterSpacing)) {
+            return false;
+        }
+        return localBatch.flush();
+    }
+
+    bool appendImpl(GeometryBatch* outlineBatch, GeometryBatch* fillBatch,
+        const std::string& string, float x, float y, float scale,
+        SDL_Color color, const ViewInfo* view, int layoutWidth, int layoutHeight,
+        const SDL_FRect* clip, bool ensureDownscaledFillGap, float letterSpacing) {
+        if (!outlineBatch || !fillBatch) return false;
         if (!std::isfinite(letterSpacing)) return SDL_SetError("Invalid letter spacing");
         CachedText* cached = getText(string);
         if (!cached || !renderer_) return false;
         TTF_TextData* data = cached->text->internal;
         if (!data) return false;
 
-        // A completed draw has flushed every geometry run, so old pages can be
-        // discarded here without invalidating textures queued for rendering.
-        if (fill_.pages.size() + outline_.pages.size() > maxAtlasPages_)
+        // Flush queued geometry before resetting atlases so no batch references
+        // destroyed page textures.
+        if (fill_.pages.size() + outline_.pages.size() > maxAtlasPages_) {
+            if (!outlineBatch->flush()) return false;
+            if (fillBatch != outlineBatch && !fillBatch->flush()) return false;
             resetAtlases();
+        }
 
         // Upload every missing glyph before emitting geometry. Updating an atlas
         // page while a batch references it would break draw ordering.
@@ -165,8 +205,7 @@ private:
         const bool adjustSpacing = letterSpacing != 0.f || (ensureDownscaledFillGap && scale < 1.f);
         if (adjustSpacing && !prepareFillGapOffsets(cached, scale, letterSpacing,
             ensureDownscaledFillGap && scale < 1.f)) return false;
-
-        GeometryBatch batch;
+        const bool applyNonZeroSpacing = adjustSpacing && !cached->fillGapOffsetsZero;
         const SDL_FColor fillTop{color.r / 255.f, color.g / 255.f,
             color.b / 255.f, color.a / 255.f};
         SDL_FColor fillBottom = fillTop;
@@ -204,19 +243,20 @@ private:
         }
 
         auto pass = [&](bool isOutline) -> bool {
+            GeometryBatch& batch = isOutline ? *outlineBatch : *fillBatch;
             const Atlas& atlas = isOutline ? outline_ : fill_;
             for (int i = 0; i < data->num_ops; ++i) {
                 const auto& op = data->ops[i];
                 if (op.cmd == TTF_DRAW_COMMAND_FILL && !isOutline) {
                     if (!solidTexture_ && !createSolidTexture()) return false;
                     int lineIndex = 0;
-                    if (adjustSpacing && !cached->lineY.empty()) {
+                    if (applyNonZeroSpacing && !cached->lineY.empty()) {
                         for (size_t line = 1; line < cached->lineY.size(); ++line) {
                             if (op.fill.rect.y < cached->lineY[line]) break;
                             lineIndex = static_cast<int>(line);
                         }
                     }
-                    const float extraWidth = adjustSpacing &&
+                    const float extraWidth = applyNonZeroSpacing &&
                         lineIndex < static_cast<int>(cached->lineFillGapOffsets.size())
                         ? cached->lineFillGapOffsets[lineIndex] : 0.f;
                     const SDL_FRect dst{x + op.fill.rect.x * scale,
@@ -235,7 +275,7 @@ private:
                 const Glyph& glyph = *(isOutline ? cached->outlineGlyphs[i] : cached->fillGlyphs[i]);
                 SDL_Texture* texture = atlas.pages[glyph.page].texture;
                 const float offset = isOutline ? static_cast<float>(outlinePx_) : 0.f;
-                const float spacingOffset = adjustSpacing &&
+                const float spacingOffset = applyNonZeroSpacing &&
                     i < static_cast<int>(cached->opFillGapOffsets.size())
                     ? cached->opFillGapOffsets[i] : 0.f;
                 const SDL_FRect dst{
@@ -261,7 +301,7 @@ private:
         };
         if (outlinePx_ && !pass(true)) return false;
         if (!pass(false)) return false;
-        return batch.flush();
+        return true;
     }
 
     struct GlyphKey {
@@ -283,6 +323,18 @@ private:
         TTF_ImageType imageType = TTF_IMAGE_INVALID;
         std::vector<InkRow> inkRows;
     };
+    static constexpr int32_t kNoInkOverlap = std::numeric_limits<int32_t>::max();
+    struct GapLine {
+        int width = 0;
+        int y = 0;
+        uint32_t firstStep = 0;
+        uint32_t stepCount = 0;
+    };
+    struct GapStep {
+        uint32_t firstOp = 0;
+        uint32_t opCount = 0;
+        int32_t rawInkGap = kNoInkOverlap;
+    };
     struct CachedText {
         TTF_Text* text = nullptr;
         int width = 0;
@@ -290,7 +342,14 @@ private:
         bool ready = false;
         std::vector<const Glyph*> fillGlyphs;
         std::vector<const Glyph*> outlineGlyphs;
+        bool topologyReady = false;
+        bool inkGapsComputed = false;
+        int32_t minRawInkGap = kNoInkOverlap;
+        std::vector<GapLine> gapLines;
+        std::vector<GapStep> gapSteps;
+        std::vector<int> gapStepOps;
         bool fillGapOffsetsReady = false;
+        bool fillGapOffsetsZero = false;
         float fillGapOffsetScale = 0.f;
         float letterSpacing = 0.f;
         bool ensureFillGap = false;
@@ -311,21 +370,19 @@ private:
         std::unordered_map<GlyphKey, Glyph, GlyphKeyHash> glyphs;
     };
 
-    float inkGap(const CachedText* cached, int previousOp, int currentOp,
-        float scale) const {
+    int32_t rawInkGapImpl(const CachedText* cached, int previousOp, int currentOp) const {
         const TTF_TextData* data = cached->text->internal;
         const auto& previous = data->ops[previousOp].copy;
         const auto& current = data->ops[currentOp].copy;
         const Glyph* previousGlyph = cached->fillGlyphs[previousOp];
         const Glyph* currentGlyph = cached->fillGlyphs[currentOp];
-        if (!previousGlyph || !currentGlyph)
-            return std::numeric_limits<float>::infinity();
+        if (!previousGlyph || !currentGlyph) return kNoInkOverlap;
 
         const int previousX = previous.dst.x;
         const int previousY = previous.dst.y;
         const int currentX = current.dst.x;
         const int currentY = current.dst.y;
-        float gap = std::numeric_limits<float>::infinity();
+        int32_t gap = kNoInkOverlap;
         // Row edges were recorded while each glyph entered the atlas. This
         // checks actual ink on overlapping scanlines, not glyph rectangles.
         for (size_t row = 0; row < previousGlyph->inkRows.size(); ++row) {
@@ -336,80 +393,146 @@ private:
                 continue;
             const auto& after = currentGlyph->inkRows[otherRow];
             if (after.left < 0) continue;
-            gap = std::min(gap, static_cast<float>(currentX + after.left -
-                previousX - before.right) * scale);
+            gap = std::min(gap, static_cast<int32_t>(currentX + after.left - previousX - before.right));
         }
         return gap;
+    }
+
+    bool ensureGapTopology(CachedText* cached, bool needInkGaps) {
+        if (!cached->topologyReady) {
+            TTF_Text* text = cached->text;
+            TTF_TextData* data = text->internal;
+            const int lineCount = std::max(1, text->num_lines);
+            std::vector<std::vector<const TTF_SubString*>> visualLines(lineCount);
+            for (int i = 0; i < data->num_clusters; ++i) {
+                const auto& cluster = data->clusters[i];
+                // Line separators have cluster entries but are not spacing slots.
+                const bool lineBreak = cluster.length > 0 &&
+                    (text->text[cluster.offset] == '\n' || text->text[cluster.offset] == '\r');
+                if (cluster.length > 0 && cluster.line_index >= 0 &&
+                    cluster.line_index < lineCount && !lineBreak)
+                    visualLines[cluster.line_index].push_back(&cluster);
+            }
+
+            cached->gapLines.clear();
+            cached->gapSteps.clear();
+            cached->gapStepOps.clear();
+            cached->gapLines.reserve(lineCount);
+
+            for (int lineIndex = 0; lineIndex < lineCount; ++lineIndex) {
+                auto& clusters = visualLines[lineIndex];
+                if (!std::is_sorted(clusters.begin(), clusters.end(),
+                    [](const TTF_SubString* a, const TTF_SubString* b) {
+                        return a->rect.x < b->rect.x;
+                    })) {
+                    std::stable_sort(clusters.begin(), clusters.end(),
+                        [](const TTF_SubString* a, const TTF_SubString* b) {
+                            return a->rect.x < b->rect.x;
+                        });
+                }
+
+                std::vector<std::vector<int>> clusterOps(clusters.size());
+                for (int opIndex = 0; opIndex < data->num_ops; ++opIndex) {
+                    const auto& op = data->ops[opIndex];
+                    if (op.cmd != TTF_DRAW_COMMAND_COPY) continue;
+                    for (size_t step = 0; step < clusters.size(); ++step) {
+                        if (op.copy.text_offset >= clusters[step]->offset &&
+                            op.copy.text_offset < clusters[step]->offset + clusters[step]->length) {
+                            clusterOps[step].push_back(opIndex);
+                            break;
+                        }
+                    }
+                }
+
+                GapLine gl;
+                TTF_SubString line{};
+                gl.width = text->num_lines == 1 ? cached->width :
+                    (TTF_GetTextSubStringForLine(text, lineIndex, &line) ? line.rect.w : cached->width);
+                gl.y = line.rect.y;
+                gl.firstStep = static_cast<uint32_t>(cached->gapSteps.size());
+                gl.stepCount = static_cast<uint32_t>(clusters.size());
+
+                for (size_t step = 0; step < clusters.size(); ++step) {
+                    GapStep gs;
+                    gs.firstOp = static_cast<uint32_t>(cached->gapStepOps.size());
+                    gs.opCount = static_cast<uint32_t>(clusterOps[step].size());
+                    cached->gapStepOps.insert(cached->gapStepOps.end(),
+                        clusterOps[step].begin(), clusterOps[step].end());
+                    cached->gapSteps.push_back(gs);
+                }
+                cached->gapLines.push_back(gl);
+            }
+            cached->topologyReady = true;
+            cached->inkGapsComputed = false;
+            cached->minRawInkGap = kNoInkOverlap;
+        }
+
+        if (needInkGaps && !cached->inkGapsComputed) {
+            if (!prepareGlyphs(cached)) return false;
+            int32_t minRaw = kNoInkOverlap;
+            for (const auto& gl : cached->gapLines) {
+                for (uint32_t s = 1; s < gl.stepCount; ++s) {
+                    const auto& prevStep = cached->gapSteps[gl.firstStep + s - 1];
+                    auto& currStep = cached->gapSteps[gl.firstStep + s];
+                    if (prevStep.opCount == 1 && currStep.opCount == 1) {
+                        const int prevOp = cached->gapStepOps[prevStep.firstOp];
+                        const int currOp = cached->gapStepOps[currStep.firstOp];
+                        currStep.rawInkGap = rawInkGapImpl(cached, prevOp, currOp);
+                        minRaw = std::min(minRaw, currStep.rawInkGap);
+                    } else {
+                        currStep.rawInkGap = kNoInkOverlap;
+                    }
+                }
+            }
+            cached->minRawInkGap = minRaw;
+            cached->inkGapsComputed = true;
+        }
+        return true;
     }
 
     bool prepareFillGapOffsets(CachedText* cached, float scale,
         float letterSpacing, bool ensureFillGap) {
         if (cached->fillGapOffsetsReady && cached->fillGapOffsetScale == scale &&
             cached->letterSpacing == letterSpacing && cached->ensureFillGap == ensureFillGap) return true;
-        if (ensureFillGap && !prepareGlyphs(cached)) return false;
-        TTF_Text* text = cached->text;
-        TTF_TextData* data = text->internal;
-        const int lineCount = std::max(1, text->num_lines);
-        std::vector<std::vector<const TTF_SubString*>> visualLines(lineCount);
-        for (int i = 0; i < data->num_clusters; ++i) {
-            const auto& cluster = data->clusters[i];
-            // Line separators have cluster entries but are not spacing slots.
-            const bool lineBreak = cluster.length > 0 &&
-                (text->text[cluster.offset] == '\n' || text->text[cluster.offset] == '\r');
-            if (cluster.length > 0 && cluster.line_index >= 0 &&
-                cluster.line_index < lineCount && !lineBreak)
-                visualLines[cluster.line_index].push_back(&cluster);
+        if (!ensureGapTopology(cached, ensureFillGap)) return false;
+
+        if (letterSpacing == 0.f && (!ensureFillGap ||
+            cached->minRawInkGap == kNoInkOverlap ||
+            static_cast<float>(cached->minRawInkGap) * scale >= minimumInkGapPx_)) {
+            cached->fillGapOffsetsZero = true;
+            cached->fillGapOffsetScale = scale;
+            cached->letterSpacing = letterSpacing;
+            cached->ensureFillGap = ensureFillGap;
+            cached->fillGapOffsetsReady = true;
+            return true;
         }
 
+        TTF_TextData* data = cached->text->internal;
+        cached->fillGapOffsetsZero = false;
         cached->lineWidths.clear();
         cached->lineFillGapOffsets.clear();
         cached->lineY.clear();
-        cached->lineWidths.reserve(lineCount);
-        cached->lineFillGapOffsets.reserve(lineCount);
-        cached->lineY.reserve(lineCount);
+        cached->lineWidths.reserve(cached->gapLines.size());
+        cached->lineFillGapOffsets.reserve(cached->gapLines.size());
+        cached->lineY.reserve(cached->gapLines.size());
         cached->opFillGapOffsets.assign(data->num_ops, 0.f);
-        for (int lineIndex = 0; lineIndex < lineCount; ++lineIndex) {
-            auto& clusters = visualLines[lineIndex];
-            std::stable_sort(clusters.begin(), clusters.end(),
-                [](const TTF_SubString* a, const TTF_SubString* b) {
-                    return a->rect.x < b->rect.x;
-                });
-            std::vector<std::vector<int>> clusterOps(clusters.size());
-            for (int opIndex = 0; opIndex < data->num_ops; ++opIndex) {
-                const auto& op = data->ops[opIndex];
-                if (op.cmd != TTF_DRAW_COMMAND_COPY) continue;
-                for (size_t step = 0; step < clusters.size(); ++step) {
-                    if (op.copy.text_offset >= clusters[step]->offset &&
-                        op.copy.text_offset < clusters[step]->offset + clusters[step]->length) {
-                        clusterOps[step].push_back(opIndex);
-                        break;
-                    }
-                }
-            }
-            float offset = 0.f;
-            for (size_t step = 0; step < clusters.size(); ++step) {
-                // Tracking is between visual clusters, including spaces, never
-                // inside a combining sequence or a shaped ligature. It is in
-                // layout pixels and therefore independent of raster mip size.
-                if (step > 0) offset += letterSpacing;
-                // SDL_ttf clusters keep combining marks and ligatures together.
-                // Apply a gap only between separate clusters with one glyph each.
-                if (ensureFillGap && step > 0 &&
-                    clusterOps[step - 1].size() == 1 && clusterOps[step].size() == 1) {
-                    const float gap = inkGap(cached, clusterOps[step - 1][0],
-                        clusterOps[step][0], scale);
-                    if (std::isfinite(gap))
-                        offset += std::max(0.f, std::ceil(minimumInkGapPx_ - gap - letterSpacing));
-                }
-                for (int opIndex : clusterOps[step])
-                    cached->opFillGapOffsets[opIndex] = offset;
-            }
 
-            TTF_SubString line{};
-            cached->lineWidths.push_back(text->num_lines == 1 ? cached->width :
-                (TTF_GetTextSubStringForLine(text, lineIndex, &line) ? line.rect.w : cached->width));
+        for (const auto& gl : cached->gapLines) {
+            float offset = 0.f;
+            for (uint32_t s = 0; s < gl.stepCount; ++s) {
+                const auto& gs = cached->gapSteps[gl.firstStep + s];
+                if (s > 0) offset += letterSpacing;
+                if (ensureFillGap && s > 0 && gs.rawInkGap != kNoInkOverlap) {
+                    const float gap = static_cast<float>(gs.rawInkGap) * scale;
+                    offset += std::max(0.f, std::ceil(minimumInkGapPx_ - gap - letterSpacing));
+                }
+                for (uint32_t k = 0; k < gs.opCount; ++k) {
+                    cached->opFillGapOffsets[cached->gapStepOps[gs.firstOp + k]] = offset;
+                }
+            }
+            cached->lineWidths.push_back(gl.width);
             cached->lineFillGapOffsets.push_back(offset);
-            cached->lineY.push_back(line.rect.y);
+            cached->lineY.push_back(gl.y);
         }
         cached->fillGapOffsetScale = scale;
         cached->letterSpacing = letterSpacing;
@@ -455,7 +578,7 @@ private:
         }
         // Keep recently used rows across selections without retaining an
         // unbounded number of SDL_ttf layouts.
-        if (texts_.size() >= 1024) {
+        if (texts_.size() >= 4096) {
             auto oldest = texts_.find(recency_.front());
             TTF_DestroyText(oldest->second.text);
             texts_.erase(oldest);
@@ -571,13 +694,17 @@ private:
     }
 
     void resetAtlases() {
+        ++atlasGeneration_;
         for (auto& page : fill_.pages) SDL_DestroyTexture(page.texture);
         for (auto& page : outline_.pages) SDL_DestroyTexture(page.texture);
         fill_ = Atlas{};
         outline_ = Atlas{};
         for (auto& entry : texts_) {
             entry.second.ready = false;
+            entry.second.inkGapsComputed = false;
+            entry.second.minRawInkGap = kNoInkOverlap;
             entry.second.fillGapOffsetsReady = false;
+            entry.second.fillGapOffsetsZero = false;
             entry.second.fillGlyphs.clear();
             entry.second.outlineGlyphs.clear();
         }
@@ -608,6 +735,7 @@ private:
     SDL_Color outlineColor_{};
     bool gradient_ = false;
     bool asciiPrewarmed_ = false;
+    uint64_t atlasGeneration_ = 1;
     TTF_TextEngine engine_{};
     std::unordered_map<std::string, CachedText> texts_;
     std::list<std::string> recency_;

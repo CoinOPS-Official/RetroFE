@@ -29,6 +29,7 @@ public:
     void allocateGraphicsMemory() override;
     void pumpGraphicsPreparation() override;
     bool isGraphicsReadyForFirstRender() const override;
+    bool appendRenderState(uint64_t& hash) const override;
     Component* findComponent(const std::string& collection, const std::string& type,
         const std::string& basename, std::string_view filepath, bool systemMode, bool isVideo);
 

@@ -313,8 +313,7 @@ void MusicPlayerComponent::onPcmDataReceived(const Uint8* data, int len) {
 
 void MusicPlayerComponent::loadVolumeBarTextures() {
 	// Get layout name from config
-	std::string layoutName;
-	config_.getProperty(OPTION_LAYOUT, layoutName);
+	std::string layoutName = config_.getString(OPTION_LAYOUT);
 
 	// Base paths for volume bar images
 	std::vector<std::string> searchPaths;
@@ -1760,8 +1759,7 @@ void MusicPlayerComponent::loadAlbumArt() {
 }
 
 SDL_Texture* MusicPlayerComponent::loadDefaultAlbumArt() {
-	std::string layoutName;
-	config_.getProperty(OPTION_LAYOUT, layoutName);
+	std::string layoutName = config_.getString(OPTION_LAYOUT);
 	std::vector<std::string> searchPaths = {
 		Utils::combinePath(Configuration::absolutePath, "layouts", layoutName,
 						  "collections", "_common", "medium_artwork", "albumart", "default.png"),
@@ -1919,8 +1917,7 @@ Component* MusicPlayerComponent::reloadComponent() {
 	}
 
 	// Logic for image components (relatively unchanged but ensure proper cleanup)
-	std::string layoutName;
-	config_.getProperty(OPTION_LAYOUT, layoutName);
+	std::string layoutName = config_.getString(OPTION_LAYOUT);
 	std::string imagePathPrefix; // Determine this based on commonMode_ etc.
 	if (commonMode_) {
 		imagePathPrefix = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName, "collections", "_common", "medium_artwork", typeLC);

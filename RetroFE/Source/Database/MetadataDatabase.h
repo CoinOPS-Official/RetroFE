@@ -17,6 +17,7 @@
 
 #include <string>
 #include <filesystem>
+#include <vector>
 
 class DB;
 class Configuration;
@@ -47,14 +48,14 @@ public:
     void injectMetadata(CollectionInfo* collection);
 
 private:
-    bool needsRefresh();
-    std::filesystem::file_time_type timeDir(const std::string& path);
+    bool needsRefresh(bool ignoreLock = false);
+    std::vector<std::filesystem::path> referencedHyperlists_();
 
-    // Scan meta/hyperlist for *.xml, read optional .remote sidecar,
+    // Resolve collection metadata.type references, read optional .remote sidecars,
     // fetch+merge if remote newer. Returns true if any local file changed.
     bool syncAllHyperlistRemotes_();
 
-    // Import all local *.xml (no network).
+    // Import only collection-referenced local XMLs (no network).
     bool importAllHyperlists_();
 
     Configuration& config_;

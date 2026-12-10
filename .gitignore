@@ -1,39 +1,40 @@
-syntax: glob
-*.orig
+# CMake build trees and generated distribution packages.
+/RetroFE/Build/
+/RetroFE/Build-*/
+/Artifacts/
+/Package/Environment/Windows/retrofe/
+CMakeUserPresets.json
+
+# IDE and operating-system metadata.
+.vs/
 *.suo
-.git
-Build/
-Documentation/Documentation/*
-Documentation/Artifacts/*
-Documentation/Manual/_build/*
-Configuration/Configuration/bin/**
-Configuration/Configuration/obj/**
-Artifacts/**
-BP Files/Page.cpp
-BP Files/RetroFE.cpp
-/.vs
-/RetroFE/Builds
-/RetroFE/Build2
-RetroFE/BuildRelease
+*.vcxproj.user
+*.xcuserstate
 .DS_Store
 .vscode/settings.json
-*.xcuserstate
-*.log
-RetroFE/Source/autogen/versioning.h
-CLAUDE.md
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/tasks.json
-/RetroFE/Buildbak
 
-.gitignore
-!/RetroFE/Source/.gitignore
+# Generated Python caches, logs and merge backups.
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.orig
 
-# Build products and a locally retained, retired dependency checkout.
-/RetroFE/Build-*/
-/Package/Environment/Windows/retrofe/
+# Local tool attachments and a legacy generated version header.
+/RetroFE/Source/.codex-attachments/
+/RetroFE/Source/.codex-remote-attachments/
+/RetroFE/Source/autogen/versioning.h
+
+# Locally supplied font copies.
 /Package/Environment/Common/layouts/Arcades/fonts/Symbola.ttf
 /Package/Environment/Common/retrofe/Symbola.ttf
-/RetroFE/Source/.codex-remote-attachments
-/RetroFE/Source/Prototypes
-/RetroFE/Source/test_failure.txt
+/RetroFE/Source/cmake/WINDOWS-RUNTIME.md
+
+# Agent-only instructions, handoffs and personal notes.
+AGENTS.md
+CLAUDE.md
+agent-handoff/
+/docs/local/

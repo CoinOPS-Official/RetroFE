@@ -1,4 +1,4 @@
 [submodule "RetroFE/ThirdParty/openhi2txt"]
 	path = RetroFE/ThirdParty/openhi2txt
 	url = https://github.com/inigomonyota/openhi2txt.git
-	branch = codex/chd-support
+	branch = main

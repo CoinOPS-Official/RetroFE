@@ -14,6 +14,8 @@
  * along with RetroFE.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#pragma once
+
 #include <string>
 
 //**************************************************************************
@@ -57,6 +59,7 @@
 
 // RENDERER OPTIONS
 #define OPTION_VSYNC                 "vSync"
+#define OPTION_VIDEOBACKEND          "VideoBackend"
 #define OPTION_HARDWAREVIDEOACCEL    "HardwareVideoAccel"
 #define OPTION_AVDECMAXTHREADS       "AvdecMaxThreads"
 #define OPTION_MUTEVIDEO             "MuteVideo"
@@ -129,6 +132,7 @@
 #define OPTION_SDLGAMECONTROLLER       "SDLGameController"
 
 // METADATA OPTIONS
+#define OPTION_METADATAUPDATEENABLED "metadataUpdateEnabled"
 #define OPTION_METALOCK               "metaLock"
 #define OPTION_OVERWRITEXML           "overwriteXML"
 #define OPTION_SHOWPARENTHESIS        "showParenthesis"
@@ -142,11 +146,15 @@
 #define OPTION_BASEITEMPATH           "baseItemPath"
 
 // Forward declaration
+class Configuration;
 struct options_entry;
 
 class global_options
 {
 public:
+    explicit global_options(Configuration* config = nullptr) : config_(config) {}
+    void setConfig(Configuration* config) { config_ = config; }
+
     enum class option_type {
         INVALID,         // invalid
         HEADER,          // a header item
@@ -176,180 +184,126 @@ public:
     };
 
     // Definition of functions to directly return the values of specific options
-    const char* log() { return value(OPTION_LOG); }
-    bool dumpproperties() { return bool_value(OPTION_DUMPPROPERTIES); }
+    std::string log() const { return str_value(OPTION_LOG); }
+    bool dumpproperties() const { return bool_value(OPTION_DUMPPROPERTIES); }
 
-    int numscreens() { return int_value(OPTION_NUMSCREENS); }
-	const char* screenorder() { return value(OPTION_SCREENORDER); }
-    bool fullscreen() { return bool_value(OPTION_FULLSCREEN); }
-    const char* horizontal() { return value(OPTION_HORIZONTAL); }
-    const char* vertical() { return value(OPTION_VERTICAL); }
-    int screennum() { return int_value(OPTION_SCREENNUM); }
-    bool fullscreenx() { return bool_value(OPTION_FULLSCREENX); }
-    int horizontalx() { return int_value(OPTION_HORIZONTALX); }
-    int verticalx() { return int_value(OPTION_VERTICALX); }
-    int screennumx() { return int_value(OPTION_SCREENNUMX); }
-    bool mirrorx() { return bool_value(OPTION_MIRRORX); }
-    int rotationx() { return int_value(OPTION_ROTATIONX); }
+    int numscreens() const { return int_value(OPTION_NUMSCREENS); }
+    std::string screenorder() const { return str_value(OPTION_SCREENORDER); }
+    bool fullscreen() const { return bool_value(OPTION_FULLSCREEN); }
+    std::string horizontal() const { return str_value(OPTION_HORIZONTAL); }
+    std::string vertical() const { return str_value(OPTION_VERTICAL); }
+    int screennum() const { return int_value(OPTION_SCREENNUM); }
+    bool mirror() const { return bool_value(OPTION_MIRROR); }
+    int rotation() const { return int_value(OPTION_ROTATION); }
+    bool fullscreenx() const { return bool_value(OPTION_FULLSCREENX); }
+    int horizontalx() const { return int_value(OPTION_HORIZONTALX); }
+    int verticalx() const { return int_value(OPTION_VERTICALX); }
+    int screennumx() const { return int_value(OPTION_SCREENNUMX); }
+    bool mirrorx() const { return bool_value(OPTION_MIRRORX); }
+    int rotationx() const { return int_value(OPTION_ROTATIONX); }
 
-    bool windowborder() { return bool_value(OPTION_WINDOWBORDER); }
-    bool windowresize() { return bool_value(OPTION_WINDOWRESIZE); }
-    int fps() { return int_value(OPTION_FPS); }
-    int fpsidle() { return int_value(OPTION_FPSIDLE); }
-	bool showfps() { return bool_value(OPTION_SHOWFPS); }
-    bool hidemouse() { return bool_value(OPTION_HIDEMOUSE); }
-    bool animateduringgame() { return bool_value(OPTION_ANIMATEDURINGGAME); }
+    bool windowborder() const { return bool_value(OPTION_WINDOWBORDER); }
+    bool windowresize() const { return bool_value(OPTION_WINDOWRESIZE); }
+    int fps() const { return int_value(OPTION_FPS); }
+    int fpsidle() const { return int_value(OPTION_FPSIDLE); }
+    bool showfps() const { return bool_value(OPTION_SHOWFPS); }
+    bool hidemouse() const { return bool_value(OPTION_HIDEMOUSE); }
+    bool animateduringgame() const { return bool_value(OPTION_ANIMATEDURINGGAME); }
 
-    bool videoenable() { return bool_value(OPTION_VIDEOENABLE); }
-    int videoloop() { return int_value(OPTION_VIDEOLOOP); }
-    bool disablevideorestart() { return bool_value(OPTION_DISABLEVIDEORESTART); }
-    bool disablepauseonscroll() { return bool_value(OPTION_DISABLEPAUSEONSCROLL); }
+    bool videoenable() const { return bool_value(OPTION_VIDEOENABLE); }
+    int videoloop() const { return int_value(OPTION_VIDEOLOOP); }
+    bool disablevideorestart() const { return bool_value(OPTION_DISABLEVIDEORESTART); }
+    bool disablepauseonscroll() const { return bool_value(OPTION_DISABLEPAUSEONSCROLL); }
 
-    bool vsync() { return bool_value(OPTION_VSYNC); }
-    bool hardwarevideoaccel() { return bool_value(OPTION_HARDWAREVIDEOACCEL); }
-    int avdecmaxthreads() { return int_value(OPTION_AVDECMAXTHREADS); }
-    bool mutevideo() { return bool_value(OPTION_MUTEVIDEO); }
-    int sdlrenderdriver() { return int_value(OPTION_SDLRENDERDRIVER); }
-    int scalequality() { return int_value(OPTION_SCALEQUALITY); }
-    const char* layoutscalemode() { return value(OPTION_LAYOUTSCALEMODE); }
-    bool highpriority() { return bool_value(OPTION_HIGHPRIORITY); }
-    bool unloadsdl() { return bool_value(OPTION_UNLOADSDL); }
-    bool minimizeonfocusloss() { return bool_value(OPTION_MINIMIZEONFOCUSLOSS); }
-    int avdecthreadtype() { return int_value(OPTION_AVDECTHREADTYPE); }
-    int glswapinterval() { return int_value(OPTION_GLSWAPINTERVAL); }
+    bool vsync() const { return bool_value(OPTION_VSYNC); }
+    std::string videobackend() const { return str_value(OPTION_VIDEOBACKEND); }
+    bool hardwarevideoaccel() const { return bool_value(OPTION_HARDWAREVIDEOACCEL); }
+    int avdecmaxthreads() const { return int_value(OPTION_AVDECMAXTHREADS); }
+    bool mutevideo() const { return bool_value(OPTION_MUTEVIDEO); }
+    std::string sdlrenderdriver() const { return str_value(OPTION_SDLRENDERDRIVER); }
+    int scalequality() const { return int_value(OPTION_SCALEQUALITY); }
+    std::string layoutscalemode() const { return str_value(OPTION_LAYOUTSCALEMODE); }
+    bool highpriority() const { return bool_value(OPTION_HIGHPRIORITY); }
+    bool unloadsdl() const { return bool_value(OPTION_UNLOADSDL); }
+    bool minimizeonfocusloss() const { return bool_value(OPTION_MINIMIZEONFOCUSLOSS); }
+    int avdecthreadtype() const { return int_value(OPTION_AVDECTHREADTYPE); }
+    int glswapinterval() const { return int_value(OPTION_GLSWAPINTERVAL); }
 
-    const char* layout() { return value(OPTION_LAYOUT); }
-    const char* randomlayout() { return value(OPTION_RANDOMLAYOUT); }
-    const char* firstplaylist() { return value(OPTION_FIRSTPLAYLIST); }
-    const char* autoplaylist() { return value(OPTION_AUTOPLAYLIST); }
-    const char* cycleplaylist() { return value(OPTION_CYCLEPLAYLIST); }
-    const char* firstcollection() { return value(OPTION_FIRSTCOLLECTION); }
-    const char* cyclecollection() { return value(OPTION_CYCLECOLLECTION); }
-    int lastplayedsize() { return int_value(OPTION_LASTPLAYEDSIZE); }
-    const char* lastplayedskipcollection() { return value(OPTION_LASTPLAYEDSKIPCOLLECTION); }
-	const char* lastplayedsorttype() { return value(OPTION_LASTPLAYEDSORTTYPE); }
-    bool enteroncollection() { return bool_value(OPTION_ENTERONCOLLECTION); }
-    bool backoncollection() { return bool_value(OPTION_BACKONCOLLECTION); }
-    bool startcollectionenter() { return bool_value(OPTION_STARTCOLLECTIONENTER); }
-    bool exitonfirstpageback() { return bool_value(OPTION_EXITONFIRSTPAGEBACK); }
-    bool remembermenu() { return bool_value(OPTION_REMEMBERMENU); }
-    bool backonempty() { return bool_value(OPTION_BACKONEMPTY); }
-    bool subssplit() { return bool_value(OPTION_SUBSSPLIT); }
-    bool cfwlettersub() { return bool_value(OPTION_CFWLETTERSUB); }
-    bool prevlettersubtocurrent() { return bool_value(OPTION_PREVLETTERSUBTOCURRENT); }
-    bool randomstart() { return bool_value(OPTION_RANDOMSTART); }
-    bool randomplaylist() { return bool_value(OPTION_RANDOMPLAYLIST);}
-    bool kiosk() { return bool_value(OPTION_KIOSK); }
-    bool globalfavlast() { return bool_value(OPTION_GLOBALFAVLAST); }
-    bool infoexitonscroll() { return bool_value(OPTION_INFOEXITONSCROLL); }
-    bool jukebox() { return bool_value(OPTION_JUKEBOX); }
-    bool fixedreslayouts() { return bool_value(OPTION_FIXEDRESLAYOUTS); }
-    bool screensaver() { return bool_value(OPTION_SCREENSAVER); }
+    std::string layout() const { return str_value(OPTION_LAYOUT); }
+    std::string randomlayout() const { return str_value(OPTION_RANDOMLAYOUT); }
+    std::string firstplaylist() const { return str_value(OPTION_FIRSTPLAYLIST); }
+    std::string autoplaylist() const { return str_value(OPTION_AUTOPLAYLIST); }
+    std::string cycleplaylist() const { return str_value(OPTION_CYCLEPLAYLIST); }
+    std::string firstcollection() const { return str_value(OPTION_FIRSTCOLLECTION); }
+    std::string cyclecollection() const { return str_value(OPTION_CYCLECOLLECTION); }
+    int lastplayedsize() const { return int_value(OPTION_LASTPLAYEDSIZE); }
+    std::string lastplayedskipcollection() const { return str_value(OPTION_LASTPLAYEDSKIPCOLLECTION); }
+    std::string lastplayedsorttype() const { return str_value(OPTION_LASTPLAYEDSORTTYPE); }
+    std::string action() const { return str_value(OPTION_ACTION); }
+    bool enteroncollection() const { return bool_value(OPTION_ENTERONCOLLECTION); }
+    bool backoncollection() const { return bool_value(OPTION_BACKONCOLLECTION); }
+    bool startcollectionenter() const { return bool_value(OPTION_STARTCOLLECTIONENTER); }
+    bool exitonfirstpageback() const { return bool_value(OPTION_EXITONFIRSTPAGEBACK); }
+    bool remembermenu() const { return bool_value(OPTION_REMEMBERMENU); }
+    bool backonempty() const { return bool_value(OPTION_BACKONEMPTY); }
+    bool subssplit() const { return bool_value(OPTION_SUBSSPLIT); }
+    bool cfwlettersub() const { return bool_value(OPTION_CFWLETTERSUB); }
+    bool prevlettersubtocurrent() const { return bool_value(OPTION_PREVLETTERSUBTOCURRENT); }
+    bool randomstart() const { return bool_value(OPTION_RANDOMSTART); }
+    bool randomplaylist() const { return bool_value(OPTION_RANDOMPLAYLIST); }
+    bool kiosk() const { return bool_value(OPTION_KIOSK); }
+    bool globalfavlast() const { return bool_value(OPTION_GLOBALFAVLAST); }
+    bool infoexitonscroll() const { return bool_value(OPTION_INFOEXITONSCROLL); }
+    bool jukebox() const { return bool_value(OPTION_JUKEBOX); }
+    bool fixedreslayouts() const { return bool_value(OPTION_FIXEDRESLAYOUTS); }
+    bool screensaver() const { return bool_value(OPTION_SCREENSAVER); }
 
-	bool globalhiscoresenabled() { return bool_value(OPTION_GLOBALHISCORESENABLED); }
+    bool globalhiscoresenabled() const { return bool_value(OPTION_GLOBALHISCORESENABLED); }
 
-    bool attractmodecycleplaylist() { return bool_value(OPTION_ATTRACTMODECYCLEPLAYLIST); }
-    int attractmodetime() { return int_value(OPTION_ATTRACTMODETIME); }
-    int attractmodenexttime() { return int_value(OPTION_ATTRACTMODENEXTTIME); }
-    int attractmodeplaylisttime() { return int_value(OPTION_ATTRACTMODEPLAYLISTTIME); }
-    const char* attractmodeskipplaylist() { return value(OPTION_ATTRACTMODESKIPPLAYLIST); }
-    int attractmodecollectiontime() { return int_value(OPTION_ATTRACTMODECOLLECTIONTIME); }
-    const char* attractmodeskipcollection() { return value(OPTION_ATTRACTMODESKIPCOLLECTION); }
-    int attractmodemintime() { return int_value(OPTION_ATTRACTMODEMINTIME); }
-    int attractmodemaxtime() { return int_value(OPTION_ATTRACTMODEMAXTIME); }
-    bool attractmodefast() { return bool_value(OPTION_ATTRACTMODEFAST); }
-    bool attractmodelaunch() { return bool_value(OPTION_ATTRACTMODELAUNCH); }
-    int attractmodelaunchruntime() { return int_value(OPTION_ATTRACTMODELAUNCHRUNTIME); }
-    int attractmodelaunchminmaxScrolls() { return int_value(OPTION_ATTRACTMODELAUNCHMINMAXSCROLLS); }
-    
-    bool collectioninputclear() { return bool_value(OPTION_COLLECTIONINPUTCLEAR); }
-    bool playlistinputclear() { return bool_value(OPTION_PLAYLISTINPUTCLEAR); }
-    bool jumpinputclear() { return bool_value(OPTION_JUMPINPUTCLEAR); }
-    bool controllercomboexit() { return bool_value(OPTION_CONTROLLERCOMBOEXIT); }
-    bool controllercombosettings() { return bool_value(OPTION_CONTROLLERCOMBOSETTINGS); }
-	const char* quicklistcollectionplaylist() { return value(OPTION_QUICKLISTCOLLECTIONPLAYLIST); }
-    const char *settingscollectionplaylist() { return value(OPTION_SETTINGSCOLLECTIONPLAYLIST); }
-    bool servostickenabled() { return bool_value(OPTION_SERVOSTIKENABLED); }
-    bool sdlgamecontroller() { return bool_value(OPTION_SDLGAMECONTROLLER); }
-    
-    bool metalock() { return bool_value(OPTION_METALOCK); }
-    bool overwritexml() { return bool_value(OPTION_OVERWRITEXML); }
-    bool showparenthesis() { return bool_value(OPTION_SHOWPARENTHESIS); }
-    bool showsquarebrackets() { return bool_value(OPTION_SHOWSQUAREBRACKETS); }
-    
-    const char *ledblinkydirectory() { return value(OPTION_LEDBLINKYDIRECTORY); }
-    
-    const char *basemediapath() { return value(OPTION_BASEMEDIAPATH); }
-    const char *baseitempath() { return value(OPTION_BASEITEMPATH); }
-    
+    bool attractmodecycleplaylist() const { return bool_value(OPTION_ATTRACTMODECYCLEPLAYLIST); }
+    int attractmodetime() const { return int_value(OPTION_ATTRACTMODETIME); }
+    int attractmodenexttime() const { return int_value(OPTION_ATTRACTMODENEXTTIME); }
+    int attractmodeplaylisttime() const { return int_value(OPTION_ATTRACTMODEPLAYLISTTIME); }
+    std::string attractmodeskipplaylist() const { return str_value(OPTION_ATTRACTMODESKIPPLAYLIST); }
+    int attractmodecollectiontime() const { return int_value(OPTION_ATTRACTMODECOLLECTIONTIME); }
+    std::string attractmodeskipcollection() const { return str_value(OPTION_ATTRACTMODESKIPCOLLECTION); }
+    int attractmodemintime() const { return int_value(OPTION_ATTRACTMODEMINTIME); }
+    int attractmodemaxtime() const { return int_value(OPTION_ATTRACTMODEMAXTIME); }
+    bool attractmodefast() const { return bool_value(OPTION_ATTRACTMODEFAST); }
+    bool attractmodelaunch() const { return bool_value(OPTION_ATTRACTMODELAUNCH); }
+    int attractmodelaunchruntime() const { return int_value(OPTION_ATTRACTMODELAUNCHRUNTIME); }
+    int attractmodelaunchminmaxScrolls() const { return int_value(OPTION_ATTRACTMODELAUNCHMINMAXSCROLLS); }
+
+    bool collectioninputclear() const { return bool_value(OPTION_COLLECTIONINPUTCLEAR); }
+    bool playlistinputclear() const { return bool_value(OPTION_PLAYLISTINPUTCLEAR); }
+    bool jumpinputclear() const { return bool_value(OPTION_JUMPINPUTCLEAR); }
+    bool controllercomboexit() const { return bool_value(OPTION_CONTROLLERCOMBOEXIT); }
+    bool controllercombosettings() const { return bool_value(OPTION_CONTROLLERCOMBOSETTINGS); }
+    std::string quicklistcollectionplaylist() const { return str_value(OPTION_QUICKLISTCOLLECTIONPLAYLIST); }
+    std::string settingscollectionplaylist() const { return str_value(OPTION_SETTINGSCOLLECTIONPLAYLIST); }
+    bool servostickenabled() const { return bool_value(OPTION_SERVOSTIKENABLED); }
+    bool sdlgamecontroller() const { return bool_value(OPTION_SDLGAMECONTROLLER); }
+
+    bool metalock() const { return bool_value(OPTION_METALOCK); }
+    bool overwritexml() const { return bool_value(OPTION_OVERWRITEXML); }
+    bool showparenthesis() const { return bool_value(OPTION_SHOWPARENTHESIS); }
+    bool showsquarebrackets() const { return bool_value(OPTION_SHOWSQUAREBRACKETS); }
+
+    std::string ledblinkydirectory() const { return str_value(OPTION_LEDBLINKYDIRECTORY); }
+
+    std::string basemediapath() const { return str_value(OPTION_BASEMEDIAPATH); }
+    std::string baseitempath() const { return str_value(OPTION_BASEITEMPATH); }
+
     // static list of options entries
     static const options_entry s_option_entries[];
-    
+
 private:
-    static const char* value(const char* optionName) {
-        for (int i = 0; s_option_entries[i].description; ++i) {
-            if (s_option_entries[i].name == nullptr) {
-                continue;
-            }
-            else if (std::string(s_option_entries[i].name) == optionName && s_option_entries[i].type == global_options::option_type::STRING) {
-                return s_option_entries[i].defvalue; // Found the matching option
-            }
-            else {
-                continue;
-            }
-        }
-        return nullptr; // Option not found or not a string type
-    }
+    std::string str_value(const char* optionName) const;
+    bool bool_value(const char* optionName) const;
+    int int_value(const char* optionName) const;
+    double float_value(const char* optionName) const;
 
-    static bool bool_value(const char* optionName) {
-        for (int i = 0; s_option_entries[i].description; ++i) {
-            if (s_option_entries[i].name == nullptr) {
-                continue;
-            }
-            else if (std::string(s_option_entries[i].name) == optionName && s_option_entries[i].type == global_options::option_type::BOOLEAN) {
-                if (std::string(s_option_entries[i].defvalue) == "false") { return false; }
-                else if (std::string(s_option_entries[i].defvalue) == "true") { return true; }
-                else { break; }
-            }
-            else {
-                continue;
-            }
-        }
-        return false; // Option not found or not a boolean type
-    }
-
-    static int int_value(const char* optionName) {
-        for (int i = 0; s_option_entries[i].description; ++i) {
-            if (s_option_entries[i].name == nullptr) {
-                continue;
-            }
-            else if (std::string(s_option_entries[i].name) == optionName && s_option_entries[i].type == global_options::option_type::INTEGER) {
-                return std::atoi(s_option_entries[i].defvalue); // Found the matching option
-            }
-            else {
-                continue;
-            }
-        }
-        return 0; // Option not found or not an integer type
-    }
-
-    static double float_value(const char* optionName) {
-        for (int i = 0; s_option_entries[i].description; ++i) {
-            if (s_option_entries[i].name == nullptr) {
-                continue;
-            }
-            else if (std::string(s_option_entries[i].name) == optionName && s_option_entries[i].type == global_options::option_type::FLOAT) {
-                return std::stod(s_option_entries[i].defvalue); // Found the matching option
-            }
-            else {
-                continue;
-            }
-        }
-        return 0.0; // Option not found or not a float type
-    }
-
-    // TODO Define similar functions for MSTRING, PATH, and other option types...
-
+    Configuration* config_{ nullptr };
 };
 
 // Function to format and print contents of global_options::options_entry

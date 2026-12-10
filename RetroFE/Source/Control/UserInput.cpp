@@ -26,15 +26,12 @@
 #include "JoyHatHandler.h"
 #include "KeyboardHandler.h"
 #include "MouseButtonHandler.h"
+#include <algorithm>
 
 UserInput::UserInput(Configuration &c)
-    : config_(c)
+    : config_(c), infoTogglePulse_(KeyCodeMax), lastKeyState_(KeyCodeMax),
+      currentKeyState_(KeyCodeMax), lastInputTime_(KeyCodeMax)
 {
-    for(unsigned int i = 0; i < KeyCodeMax; ++i) {
-        currentKeyState_[i] = false;
-        lastKeyState_[i] = false;
-        lastInputTime_[i] = 0;
-    }
     for ( unsigned int i = 0; i < cMaxJoy; i++ ) {
         joysticks_[i] = 0;
         gameControllers_[i] = 0;
@@ -52,8 +49,7 @@ UserInput::~UserInput()
 
 bool UserInput::initialize()
 {
-    sdlGameController_ = false;
-    config_.getProperty(OPTION_SDLGAMECONTROLLER, sdlGameController_);
+    sdlGameController_ = config_.getBool(OPTION_SDLGAMECONTROLLER, false);
 
     if (sdlGameController_) {
         LOG_INFO("Input", "SDL GameController mode enabled");
@@ -78,6 +74,18 @@ bool UserInput::initialize()
             LOG_ERROR("Input", "Could not determine base path for gamecontrollerdb.txt");
         }
     }
+
+    // Enumerate after loading external mappings, matching the setup/config app.
+    static_assert(cMaxJoy == ControllerSlots::Count, "Shared controller slot count must match");
+    int deviceCount = 0;
+    SDL_JoystickID* devices = sdlGameController_ ? SDL_GetGamepads(&deviceCount) : SDL_GetJoysticks(&deviceCount);
+    std::vector<std::string> devicePaths;
+    for (int i = 0; devices && i < deviceCount; ++i) {
+        const char* path = SDL_GetJoystickPathForID(devices[i]);
+        if (path) devicePaths.emplace_back(path);
+    }
+    SDL_free(devices);
+    controllerSlots_.initialize(sdlGameController_, devicePaths);
 
     // Optional keys
     MapKey("playlistUp", KeyCodePlaylistUp, false );
@@ -112,6 +120,17 @@ bool UserInput::initialize()
     MapKey("toggleGameInfo", KeyCodeToggleGameInfo, false);
     MapKey("toggleCollectionInfo", KeyCodeToggleCollectionInfo, false);
     MapKey("toggleBuildInfo", KeyCodeToggleBuildInfo, false);
+    config_.childKeyCrumbs("controls.layoutCycle", layoutCycleNames_);
+    const auto keyCount = KeyCodeMax + layoutCycleNames_.size();
+    lastKeyState_.resize(KeyCodeMax);
+    currentKeyState_.resize(KeyCodeMax);
+    lastInputTime_.resize(KeyCodeMax);
+    lastKeyState_.resize(keyCount);
+    currentKeyState_.resize(keyCount);
+    lastInputTime_.resize(keyCount);
+    infoTogglePulse_.assign(keyCount, false);
+    for (std::size_t i = 0; i < layoutCycleNames_.size(); ++i)
+        MapKey("layoutCycle." + layoutCycleNames_[i], static_cast<KeyCode_E>(KeyCodeMax + i), false);
     MapKey("settings", KeyCodeSettings, false);
 	MapKey("quickPlaylist", KeyCodeQuickList, false);
     MapKey("musicPlayer.playPause", KeyCodeMusicPlayPause, false);
@@ -152,7 +171,8 @@ bool UserInput::initialize()
 
     infoToggleBindings_.clear();
     for (const auto& entry : keyHandlers_) {
-        if (entry.second != KeyCodeToggleGameInfo && entry.second != KeyCodeToggleCollectionInfo && entry.second != KeyCodeToggleBuildInfo) continue;
+        if (entry.second < KeyCodeMax && entry.second != KeyCodeToggleGameInfo &&
+            entry.second != KeyCodeToggleCollectionInfo && entry.second != KeyCodeToggleBuildInfo) continue;
         bool shared = false;
         for (const auto& combo : keyHandlers_) {
             if ((combo.second == KeyCodeQuitCombo1 || combo.second == KeyCodeQuitCombo2) &&
@@ -461,7 +481,7 @@ bool UserInput::MapKeyCombo(const std::string& keyDescription, KeyCode_E key1, K
 void UserInput::resetStates()
 {
     for (auto& binding : infoToggleBindings_) { binding.held = false; binding.pending = false; }
-    memset(infoTogglePulse_, 0, sizeof(infoTogglePulse_));
+    std::fill(infoTogglePulse_.begin(), infoTogglePulse_.end(), 0);
     for (unsigned int i = 0; i < keyHandlers_.size(); ++i) {
         if (keyHandlers_[i].first) {
             keyHandlers_[i].first->reset();
@@ -489,8 +509,9 @@ bool UserInput::update(SDL_Event& event) {
             } else {
                 SDL_JoystickID id = SDL_GetJoystickID(SDL_GetGamepadJoystick(controller));
                 bool added = false;
+                const unsigned int assigned = controllerSlots_.claim(SDL_GetJoystickPathForID(id), gameControllers_, SDL_GetGamepadName(controller));
                 for (unsigned int i = 0; i < cMaxJoy; i++) {
-                    if (gameControllers_[i] == 0) {
+                    if (i == assigned) {
                         gameControllers_[i] = id;
                         LOG_INFO("Input", "Game controller connected, assigned to slot " << i);
                         added = true;
@@ -511,6 +532,7 @@ bool UserInput::update(SDL_Event& event) {
                 if (gameControllers_[i] == e.gdevice.which) {
                     owned = true;
                     gameControllers_[i] = 0;
+                    controllerSlots_.release(i);
                     LOG_INFO("Input", "Game controller disconnected from slot " << i);
                     break;
                 }
@@ -544,8 +566,9 @@ bool UserInput::update(SDL_Event& event) {
             } else {
                 SDL_JoystickID id = SDL_GetJoystickID(joy);
                 bool added = false;
+                const unsigned int assigned = controllerSlots_.claim(SDL_GetJoystickPathForID(id), joysticks_, SDL_GetJoystickName(joy));
                 for (unsigned int i = 0; i < cMaxJoy; i++) {
-                    if (joysticks_[i] == 0) {
+                    if (i == assigned) {
                         joysticks_[i] = id;
                         LOG_INFO("Input", "Joystick connected, assigned to slot " << i);
                         added = true;
@@ -566,6 +589,7 @@ bool UserInput::update(SDL_Event& event) {
                 if (joysticks_[i] == e.jdevice.which) {
                     owned = true;
                     joysticks_[i] = 0;
+                    controllerSlots_.release(i);
                     LOG_INFO("Input", "Joystick disconnected from slot " << i);
                     break;
                 }
@@ -678,19 +702,20 @@ void UserInput::reconfigure()
 
 void UserInput::updateKeystate() {
     // First, prepare the state for the new frame.
-    memcpy(lastKeyState_, currentKeyState_, sizeof(lastKeyState_));
-    memset(currentKeyState_, 0, sizeof(currentKeyState_));
+    lastKeyState_.swap(currentKeyState_);
+    std::fill(currentKeyState_.begin(), currentKeyState_.end(), 0);
 
     // Now, poll all handlers to aggregate the final state for this frame.
     for (unsigned int i = 0; i < keyHandlers_.size(); ++i) {
         InputHandler* h = keyHandlers_[i].first;
         if (h) {
             h->updateKeystate(); // For polling-based inputs like touch
-            currentKeyState_[keyHandlers_[i].second] |= h->pressed();
+            if (h->pressed())
+                currentKeyState_[keyHandlers_[i].second] = true;
         }
     }
     Uint64 now = SDL_GetTicks();
-    for (unsigned int i = 0; i < KeyCodeMax; ++i) {
+    for (std::size_t i = 0; i < currentKeyState_.size(); ++i) {
         // Is this a NEW press? (Hardware says true, but last frame was false)
         if (currentKeyState_[i] && !lastKeyState_[i]) {
 
@@ -709,9 +734,8 @@ void UserInput::updateKeystate() {
     }
     // Track each binding separately so keyboard alternatives still act on press.
     // A shared quit button acts on release, unless its chord consumed the press.
-    memset(infoTogglePulse_, 0, sizeof(infoTogglePulse_));
-    bool comboEnabled = false;
-    config_.getProperty(OPTION_CONTROLLERCOMBOEXIT, comboEnabled);
+    std::fill(infoTogglePulse_.begin(), infoTogglePulse_.end(), 0);
+    const bool comboEnabled = config_.getBool(OPTION_CONTROLLERCOMBOEXIT, false);
     const bool completed = comboEnabled && currentKeyState_[KeyCodeQuitCombo1] && currentKeyState_[KeyCodeQuitCombo2];
     for (auto& binding : infoToggleBindings_) {
         const bool held = binding.handler->pressed();
@@ -723,7 +747,8 @@ void UserInput::updateKeystate() {
                 binding.pending = false;
             }
         } else {
-            infoTogglePulse_[binding.key] |= held && !binding.held && newKeyPressed(binding.key);
+            if (held && !binding.held && newKeyPressed(binding.key))
+                infoTogglePulse_[binding.key] = true;
             binding.pending = false;
         }
         binding.held = held;

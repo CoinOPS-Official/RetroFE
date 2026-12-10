@@ -1,2 +1,3 @@
-/build-sdl3/
-/Prototypes/**/build/
+# Keep prototype source visible; only local build trees are generated.
+/Prototypes/**/[Bb]uild*/
+/Prototypes/**/cmake-build-*/

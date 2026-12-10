@@ -1,5 +1,11 @@
 function(retrofe_stage_runtime target)
     if(NOT WIN32)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/licenses/PicoSHA2"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../ThirdParty/picosha2/LICENSE"
+                "$<TARGET_FILE_DIR:${target}>/licenses/PicoSHA2/LICENSE"
+            VERBATIM)
         return()
     endif()
     # Plugins required by playback, visualizers, filters and hardware decoding.
@@ -25,7 +31,7 @@ function(retrofe_stage_runtime target)
         endif()
     endforeach()
     set(runtime_dirs "${GSTREAMER_ROOT}/bin")
-    set(runtime_licenses)
+    set(runtime_licenses "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../ThirdParty/picosha2/LICENSE|licenses/PicoSHA2/LICENSE")
     if(RETROFE_ENABLE_GSTREAMER_VULKAN)
         set(GSTREAMER_VULKAN_RUNTIME_ROOT "" CACHE PATH "Staged GStreamer Vulkan runtime root")
         if(GSTREAMER_VULKAN_RUNTIME_ROOT)

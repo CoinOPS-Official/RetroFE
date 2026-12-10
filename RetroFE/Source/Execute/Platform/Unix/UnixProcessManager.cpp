@@ -30,6 +30,7 @@
 #include <cerrno>  // For errno
 #include <cstdlib> // For getenv
 #include <array>
+#include <map>
 
 #include "../../../Database/Configuration.h"
 #include "../../../Utility/Log.h"
@@ -183,6 +184,53 @@ bool UnixProcessManager::isMameExeName(const std::string& exeName) {
     return (lowerName.rfind("mame", 0) == 0); // starts with "mame"
 }
 
+namespace {
+using MameSaves = std::map<std::string, std::unique_ptr<MameSaveSupervisor>>;
+MameSaves& mameSaveSupervisors() {
+    static MameSaves supervisors;
+    return supervisors;
+}
+void collectMameSaves() {
+    auto& saves = mameSaveSupervisors();
+    for (auto it = saves.begin(); it != saves.end();) {
+        if (it->second->readyToCollect() && it->second->finish()) it = saves.erase(it);
+        else ++it;
+    }
+}
+}
+
+bool UnixProcessManager::finishPendingMameSaves(const FrameTickCallback& tick, const std::string& gameKey) {
+    collectMameSaves();
+    auto& saves = mameSaveSupervisors();
+    bool finished = true;
+    for (auto it = saves.begin(); it != saves.end();) {
+        if (!gameKey.empty() && it->first != gameKey) { ++it; continue; }
+        if (it->second->finish(tick)) it = saves.erase(it);
+        else { finished = false; ++it; }
+    }
+    return finished;
+}
+
+bool UnixProcessManager::releaseMameForeground() {
+    if (!mameExitSession_ || pid_ <= 0 || !mameExitSession_->ready(pgid_)) return false;
+    auto logger = [key = mameGameKey_](bool error, const std::string& message) {
+        if (error) { LOG_ERROR("ProcessManager", key + ": " + message); }
+        else { LOG_INFO("ProcessManager", key + ": " + message); }
+    };
+    collectMameSaves();
+    auto& saves = mameSaveSupervisors();
+    if (saves.contains(mameGameKey_)) return false;
+    auto supervisor = std::make_unique<MameSaveSupervisor>();
+    if (!supervisor->adopt(pid_, pgid_, mameExitSession_, logger, {})) return false;
+    saves.emplace(mameGameKey_, std::move(supervisor));
+    LOG_INFO("ProcessManager", "MAME released foreground; retaining process group " +
+        std::to_string(pgid_) + " until saving finishes.");
+    mameExitSession_.reset();
+    pid_ = -1;
+    pgid_ = -1;
+    return true;
+}
+
 UnixProcessManager::UnixProcessManager() {
     LOG_INFO("ProcessManager", "UnixProcessManager created.");
     lastExitCode_ = -1;
@@ -255,6 +303,19 @@ bool UnixProcessManager::launch(const std::string& executable,
     workingDirectory_ = currentDirectory;
     usingFlatpakHostSpawn_ = shouldUseFlatpakHostSpawn(executable);
 
+    mameExitSession_.reset();
+    if (isMameExeName(executableName_) && !usingFlatpakHostSpawn_) {
+        if (mameGameKey_.empty()) mameGameKey_ = workingDirectory_ + "\n" + args;
+        if (!finishPendingMameSaves({}, mameGameKey_)) {
+            LOG_ERROR("ProcessManager", "Previous MAME process group still exists; refusing overlapping launch.");
+            return false;
+        }
+        mameExitSession_ = MameExitSession::create();
+        if (!mameExitSession_) {
+            LOG_WARNING("ProcessManager", "Cannot create MAME exit channel; using synchronous exit.");
+        }
+    }
+
     if (usingFlatpakHostSpawn_) {
         LOG_INFO("ProcessManager", "Flatpak AppImage detected; launching on host via flatpak-spawn.");
         LOG_INFO("ProcessManager",
@@ -299,6 +360,15 @@ bool UnixProcessManager::launch(const std::string& executable,
         // Child: we will write to fds[1] if anything fails before exec.
         // Close the read end in child.
         close(fds[0]);
+
+        if (mameExitSession_) {
+            setenv("RETROFE_MAME_EXIT_DIR", mameExitSession_->directory.c_str(), 1);
+            setenv("RETROFE_MAME_EXIT_TOKEN", mameExitSession_->token.c_str(), 1);
+        }
+        else {
+            unsetenv("RETROFE_MAME_EXIT_DIR");
+            unsetenv("RETROFE_MAME_EXIT_TOKEN");
+        }
 
         // Start a new session/process group so parent can signal -pgid_ safely.
         if (setsid() == -1) {
@@ -427,6 +497,8 @@ WaitResult UnixProcessManager::wait(double timeoutSeconds, const std::function<b
         if (elapsedFrameMs >= 33) {
             if (onFrameTick) onFrameTick();
 
+            if (releaseMameForeground()) return WaitResult::ForegroundReleased;
+
             int status = 0;
             pid_t result = waitpid(pid_, &status, WNOHANG);
             if (result == pid_) {
@@ -470,6 +542,7 @@ void UnixProcessManager::terminate() {
         int status = 0;
         const int step_ms = 50;
         for (int waited = 0; waited <= ms_timeout; waited += step_ms) {
+            if (releaseMameForeground()) return true;
             pid_t r = waitpid(target_pid, &status, WNOHANG);
             if (r == target_pid) {
                 if (WIFEXITED(status))      lastExitCode_ = WEXITSTATUS(status);
@@ -485,7 +558,7 @@ void UnixProcessManager::terminate() {
                 else {
                     LOG_INFO("ProcessManager", "Child " + std::to_string(target_pid) + " reaped (exit=" + std::to_string(lastExitCode_) + ").");
                 }
-                return true;
+                if (kill(-target_pgid, 0) != 0 && errno == ESRCH) return true;
             }
             if (r < 0 && errno != ECHILD) {
                 LOG_WARNING("ProcessManager", "waitpid transient error (errno=" + std::to_string(errno) + ").");
@@ -493,7 +566,7 @@ void UnixProcessManager::terminate() {
             else if (r < 0 && errno == ECHILD) {
                 lastExitCode_ = 0;
                 LOG_INFO("ProcessManager", "No child to reap (ECHILD). Treating as already exited.");
-                return true;
+                if (kill(-target_pgid, 0) != 0 && errno == ESRCH) return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
         }
@@ -504,7 +577,7 @@ void UnixProcessManager::terminate() {
         int total = 0;
         for (;;) {
             int status = 0;
-            pid_t r = waitpid(-1, &status, WNOHANG);
+            pid_t r = waitpid(-target_pgid, &status, WNOHANG);
             if (r > 0) { ++total; continue; }
             if (r == 0 || (r < 0 && errno == ECHILD)) break;
             break;
@@ -526,8 +599,29 @@ void UnixProcessManager::terminate() {
         }
         };
 
-    // --- MAME special-case: ask it to quit via trigger file first ---
+    // Our native MAME responds to SIGTERM by scheduling normal main-thread exit.
+    // Retain the trigger fallback only for older binaries without the handoff protocol.
     const bool isMame = isMameExeName(executableName_);
+    const pid_t nativeMamePid = mameExitSession_ ? mameExitSession_->nativePid(target_pgid) : -1;
+    if (isMame && nativeMamePid > 1) {
+        LOG_INFO("ProcessManager", "Requesting native MAME shutdown with SIGTERM, pid=" +
+            std::to_string(nativeMamePid));
+        // Signal only MAME so the wrapper can observe ready, switch workspace,
+        // and publish foreground while MAME is writing its save files.
+        kill(nativeMamePid, SIGTERM);
+        if (waitChildExitTimed(120000)) {
+            if (pid_ < 0) return;
+            reapAllChildrenNonBlocking();
+            pid_ = -1; pgid_ = -1;
+            return;
+        }
+        LOG_ERROR("ProcessManager", "Native MAME did not release foreground or exit in 120 seconds; forcing shutdown.");
+        send_group(SIGKILL, "SIGKILL");
+        (void)waitChildExitTimed(2000);
+        reapAllChildrenNonBlocking();
+        pid_ = -1; pgid_ = -1;
+        return;
+    }
     if (isMame && !workingDirectory_.empty()) {
         fs::path mameTriggerPath = fs::path(workingDirectory_) / "mame_exit.trigger";
         std::ofstream triggerFile(mameTriggerPath.string(), std::ios::out | std::ios::trunc);
@@ -536,6 +630,7 @@ void UnixProcessManager::terminate() {
             LOG_INFO("ProcessManager", "MAME detected - wrote exit trigger: " + mameTriggerPath.string());
 
             if (waitChildExitTimed(8000)) {
+                if (pid_ < 0) return; // Foreground released; background supervisor owns the group.
                 LOG_INFO("ProcessManager", "MAME exited cleanly after trigger.");
                 std::error_code ec;
                 fs::remove(mameTriggerPath, ec);
@@ -560,7 +655,8 @@ void UnixProcessManager::terminate() {
     }
 
     send_group(SIGTERM, "SIGTERM");
-    if (waitChildExitTimed(500)) {
+    if (waitChildExitTimed(isMame ? 10000 : 500)) {
+        if (pid_ < 0) return;
         reapAllChildrenNonBlocking();
         pid_ = -1; pgid_ = -1;
         LOG_INFO("ProcessManager", "Process group terminated gracefully after SIGTERM.");

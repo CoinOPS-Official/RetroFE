@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
+#include <utility>
 
 class Item;
 class Configuration;
@@ -29,6 +31,7 @@ public:
     virtual ~CollectionInfo();
     std::string settingsPath() const;
     bool saveFavorites(Item* removed = nullptr);
+    void configureFavoritesFilter();
     void sortItems();
     void sortPlaylists();
     bool isItemInLastPlayed(const Item* selectedItem);
@@ -54,6 +57,10 @@ public:
     bool hasSubs;
     bool sortDesc;
 private:
+    bool favoritesFilterActive_ = false;
+    std::vector<Item*> completeFavorites_;
+    std::set<std::pair<std::string, std::string>> allowedFavorites_;
+    void reconcileFavorites(Item* removed);
     Configuration& conf_;
     std::string metadataPath_;
     std::string extensions_;

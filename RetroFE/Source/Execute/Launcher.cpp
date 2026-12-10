@@ -16,12 +16,16 @@
 
  // --- Core Required Headers ---
 #include "Launcher.h"
+#ifdef RETROFE_HAVE_FFMPEG
+#include "../Video/FFmpegVideo.h"
+#endif
 #include "MameSoftwareResolver.h"
 #include "../Collection/CollectionInfoBuilder.h"
 #include "../Collection/Item.h"
 #include "../Database/Configuration.h"
 #include "../Database/GlobalOpts.h"
 #include "../Database/LocalHiScores.h"
+#include "../Graphics/Component/Component.h"
 #include "../Graphics/Page.h"
 #include "../RetroFE.h"
 #include "../SDL.h"
@@ -32,6 +36,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib> // For getenv
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>  // For std::unique_ptr
@@ -412,8 +417,7 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
         std::string("quitCombo for launcher \"") + launcherName +
         "\": " + (quitComboEnabled ? "enabled" : "disabled"));
 
-    bool unloadSDL = false;
-    config_.getProperty(OPTION_UNLOADSDL, unloadSDL);
+    bool unloadSDL = config_.getBool(OPTION_UNLOADSDL, false);
 
     // ---- Nested RetroFE detection (parent should NOT own quit) ----
     auto toLower = [](std::string s) {
@@ -440,7 +444,12 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
     }
     else {
         Uint64 start = SDL_GetPerformanceCounter();
-        onFrameTick = [this, currentPage, last = start]() mutable {
+        const char* disableSkipEnv = std::getenv("RETROFE_DISABLE_SECONDARY_SKIP");
+        const bool disableSecondarySkip = (disableSkipEnv && std::strcmp(disableSkipEnv, "1") == 0);
+        onFrameTick = [this, currentPage, last = start, disableSecondarySkip,
+                       lastHash = std::vector<uint64_t>{},
+                       hashValid = std::vector<bool>{},
+                       forceFrames = std::vector<int>{}]() mutable {
             Uint64 now = SDL_GetPerformanceCounter();
             double f = static_cast<double>(SDL_GetPerformanceFrequency());
             float  dt = static_cast<float>((now - last) / f);
@@ -451,14 +460,42 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
 
             if (!currentPage) return;
             currentPage->update(dt);
+#ifdef RETROFE_HAVE_FFMPEG
+            FFmpegVideo::collectRetired();
+#endif
 
-            bool multiple_display = SDL::getScreenCount() > 1;
-            bool animateDuringGame = true;
-            config_.getProperty(OPTION_ANIMATEDURINGGAME, animateDuringGame);
-            if (animateDuringGame && multiple_display) {
-                for (int i = 0; i < SDL::getScreenCount(); ++i) {
+            const int screenCount = SDL::getScreenCount();
+            bool multiple_display = screenCount > 1;
+            if (config_.getBool(OPTION_ANIMATEDURINGGAME, true) && multiple_display) {
+                if (static_cast<int>(lastHash.size()) != screenCount) {
+                    lastHash.assign(screenCount, 0);
+                    hashValid.assign(screenCount, false);
+                    forceFrames.assign(screenCount, 2);
+                }
+                for (int i = 0; i < screenCount; ++i) {
+                    if (currentPage->isGraphicsSuspended(i)) continue;
                     SDL_Renderer* r = SDL::getRenderer(i);
                     if (!r) continue;
+                    if (i >= 1 && !disableSecondarySkip) {
+                        uint64_t h = 0;
+                        const bool ok = currentPage->computeMonitorRenderHash(i, h);
+                        if (ok) {
+                            Component::hashMixU64(h, static_cast<uint64_t>(SDL::getWindowWidth(i)));
+                            Component::hashMixU64(h, static_cast<uint64_t>(SDL::getWindowHeight(i)));
+                            Component::hashMixU64(h, static_cast<uint64_t>(SDL::getDisplayWidth(i)));
+                            Component::hashMixU64(h, static_cast<uint64_t>(SDL::getDisplayHeight(i)));
+                            Component::hashMixU64(h, static_cast<uint64_t>(SDL::getRotation(i)));
+                            Component::hashMixU64(h, SDL::isMirrorEnabled(i) ? 1ULL : 0ULL);
+                        }
+                        if (forceFrames[i] == 0 && ok && hashValid[i] && lastHash[i] == h) {
+                            continue;
+                        }
+                        lastHash[i] = h;
+                        hashValid[i] = ok;
+                        if (forceFrames[i] > 0) --forceFrames[i];
+                    }
+                    SDL::startVideoFrame(r);
+                    currentPage->prepareVideoFrames(i);
                     SDL_SetRenderTarget(r, nullptr);
                     SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
                     SDL_RenderClear(r);
@@ -619,6 +656,18 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
 #endif
 
     // 6c) Launch the main process
+#ifndef WIN32
+    if (launchedExeName.rfind("mame", 0) == 0) {
+        std::error_code gameKeyError;
+        auto gamePath = fs::weakly_canonical(selectedItemsPath, gameKeyError);
+        const std::string gameKey = gameKeyError ? selectedItemsPath : gamePath.string();
+        static_cast<UnixProcessManager*>(processManager.get())->setMameGameKey(gameKey);
+        if (!UnixProcessManager::finishPendingMameSaves(onFrameTick, gameKey)) {
+            LOG_ERROR("Launcher", "This game's previous MAME save has not finished; launch deferred.");
+            return false;
+        }
+    }
+#endif
     if (!processManager->launch(executablePath, args, currentDirectory)) {
         LOG_ERROR("Launcher", "Execution failed for: " + executablePath);
         return false;
@@ -663,8 +712,7 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
         bool userInputDetected = false;
 
         if (isAttractMode) {
-            int timeout = 30;
-            config_.getProperty(OPTION_ATTRACTMODELAUNCHRUNTIME, timeout);
+            int timeout = config_.getInt(OPTION_ATTRACTMODELAUNCHRUNTIME, 30);
             auto attractModeInputCheck = [&inputMonitor]() {
                 return inputMonitor.checkInputEvents() != InputDetectionResult::NoInput;
                 };
@@ -686,9 +734,7 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
                         restrictorGuard.emplace(4);
                     }
                     CollectionInfoBuilder cib(config_, *retroFeInstance_.getMetaDb());
-                    int lastPlayedSize = 10;
-                    config_.getProperty(OPTION_LASTPLAYEDSIZE, lastPlayedSize);
-                    cib.updateLastPlayedPlaylist(currentPage->getCollection(), collectionItem, lastPlayedSize);
+                    cib.updateLastPlayedPlaylist(currentPage->getCollection(), collectionItem, config_.getInt(OPTION_LASTPLAYEDSIZE, 10));
 
                     auto quitCheck = [&inputMonitor]() { return inputMonitor.checkInputEvents() == InputDetectionResult::QuitInput; };
                     processManager->wait(0, quitCheck, onFrameTick);
@@ -717,6 +763,9 @@ bool Launcher::run(std::string collection, Item* collectionItem, Page* currentPa
             if (result == WaitResult::UserInput) {
                 LOG_INFO("Launcher", "User pressed quit combo during game. Terminating process.");
                 processManager->terminate();
+            }
+            else if (result == WaitResult::ForegroundReleased) {
+                LOG_INFO("Launcher", "MAME foreground released; save completion remains supervised.");
             }
             else {
                 LOG_INFO("Launcher", "Process completed naturally.");
@@ -862,8 +911,7 @@ void Launcher::exitScript() {
 void Launcher::LEDBlinky(int command, std::string collection, Item* collectionItem) {
 	// This entire feature is Windows-specific. On other platforms, this function is a no-op.
 #ifdef WIN32
-	std::string LEDBlinkyDirectory = "";
-	config_.getProperty(OPTION_LEDBLINKYDIRECTORY, LEDBlinkyDirectory);
+	std::string LEDBlinkyDirectory = config_.getString(OPTION_LEDBLINKYDIRECTORY);
 	if (LEDBlinkyDirectory.empty()) {
 		return;
 	}

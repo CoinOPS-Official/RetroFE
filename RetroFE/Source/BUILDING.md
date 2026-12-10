@@ -18,10 +18,18 @@ From the repository root:
 ./RetroFE/Source/Build.ps1
 ```
 
+Before configuring, the script attempts to fetch OpenHi2Txt `main` and advances a
+clean checkout when it can do so without losing local commits. It initializes
+missing submodules and uses the nested dependency revisions pinned by OpenHi2Txt.
+If the fetch is unavailable, an existing usable checkout is retained with a warning.
+Local edits are preserved. The selected revision is printed in the build output.
+Use `-SkipOpenHi2TxtUpdate` to build an already initialized revision without fetching.
+Direct CMake/Visual Studio builds use the current checkout; run `Build.ps1` to update it.
+
 The script downloads SDL's official VC development archives, checks their
 pinned SHA-256 hashes, and restores their unmodified contents before each
 configure. Explicit package paths prevent a cached CMake configuration from
-selecting a previous patched build. Versions are SDL 3.4.12, SDL_image 3.2.4,
+selecting a previous patched build. Versions are SDL 3.4.16, SDL_image 3.4.6,
 SDL_ttf 3.2.2 and SDL_mixer 3.2.4. The runtime DLLs come from these archives;
 SDL is not rebuilt locally.
 
@@ -35,6 +43,24 @@ DLLs, plugin scanner and SDL redistribution notices. GStreamer plugins are
 selected in `cmake/StageRuntime.cmake`; dependent DLLs are resolved from the
 installed SDK. Surplus known GStreamer plugins and obsolete SDL2 DLLs are pruned
 only inside the build output.
+
+`RetroFE/Build/Release` is not the application output: CMake dependencies may
+still place static libraries there. Old executables from that location have been
+archived outside the repository. Use `Build/bin/<Configuration>` for the application
+and `Build/tests/<Configuration>` for tests.
+
+Keep scratch work and personal notes outside the source checkout. Maintained
+prototypes remain in Source. Local agent instructions and handoff notes are ignored
+by Git; public build and test documentation belongs in the maintained project tree.
+
+Version metadata is refreshed on each build. Logs and command-line version output
+show a separated branch/commit label, `-dirty` for local changes, and a UTC build
+timestamp. Source archives without Git report `2504.2-source`. The build uses
+the Git executable found at configure time, so Visual Studio's PATH cannot silently
+replace the revision with an unknown value. A dirty label and timestamp help compare
+builds; use the executable's SHA-256 when exact binary identity is required.
+The version generator also preserves inherited Git runtime settings when MSBuild
+drops empty environment values; it does not discard the caller's Git configuration.
 
 `Build.ps1` runs CTest, including the software-rendering smoke test and
 OpenHi2txt tests. Test executables and their runtime dependencies are in
@@ -51,6 +77,21 @@ $env:GST_REGISTRY = "$PWD/hardware-test-registry.bin"
 
 ## Linux
 
+Use `Build.sh` for the same pre-configure OpenHi2Txt `main` refresh as the Windows
+build. It requires Python 3.9 or newer and Git for updates. Existing usable source is retained
+when offline, and local dependency edits/commits are preserved. A source archive
+without dependency Git metadata uses its supplied source. The selected revision
+and nested pins are recorded in the build directory's `openhi2txt-selection.json`.
+
+```sh
+bash RetroFE/Source/Build.sh --build-dir RetroFE/Build-linux -- -G Ninja
+```
+
+`--skip-openhi2txt-update` keeps the current source selection; `--configure-only`
+stops after configuration. For cross builds, use `--skip-tests` and pass the
+toolchain in the CMake options after `--`. Frozen release sources must be updated
+before snapshot creation and built with updating disabled afterward.
+
 Install development packages for GStreamer (core, app, audio, video and GL),
 GLib, zlib, libusb, libevdev, libudev, libserialport and libcurl, plus pkg-config.
 For DMA-BUF video import, install GStreamer 1.24+ video/allocators headers,
@@ -66,11 +107,8 @@ See [SDL's Linux dependencies](https://wiki.libsdl.org/SDL3/README-linux).
 AVIF artwork decoding is disabled by default for source builds; GStreamer
 video decoding is unaffected.
 
-```sh
-cmake -S RetroFE/Source -B RetroFE/Build-linux -DCMAKE_BUILD_TYPE=Release -DRETROFE_BUILD_TESTING=ON -DBUILD_TESTING=ON
-cmake --build RetroFE/Build-linux --parallel
-ctest --test-dir RetroFE/Build-linux --output-on-failure
-```
+The wrapper configures Release and enables the focused tests by default. Direct
+CMake commands remain available for deliberately pinned/frozen source builds.
 
 The executable is `RetroFE/Build-linux/bin/retrofe`. CMake reports which Linux
 interop backends are enabled. See [video validation](Tests/LINUX-VIDEO-INTEROP.md).

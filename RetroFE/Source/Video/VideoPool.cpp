@@ -38,6 +38,15 @@ struct SafeVideoDeleter {
             }, gst, false);
             return;
         }
+#ifdef RETROFE_HAVE_FFMPEG
+        if (auto* ffmpeg = dynamic_cast<FFmpegVideo*>(v)) {
+            if (SDL_IsMainThread()) FFmpegVideo::dispose(ffmpeg);
+            else SDL_RunOnMainThread([](void* data) {
+                FFmpegVideo::dispose(static_cast<FFmpegVideo*>(data));
+            }, ffmpeg, false);
+            return;
+        }
+#endif
         if (SDL_IsMainThread()) {
             delete v;
         } else {
@@ -56,8 +65,10 @@ bool VideoPool::shuttingDown_ = false;
 VideoPool::VideoPtr VideoPool::createNewVideo(int monitor, bool softOverlay) {
     VideoPtr vid;
 #ifdef RETROFE_HAVE_FFMPEG
-    if (VideoFactory::backend() == "ffmpeg")
+    if (VideoFactory::backend() == "ffmpeg") {
+        if (!FFmpegVideo::canCreate(monitor)) return nullptr;
         vid = std::shared_ptr<FFmpegVideo>(new FFmpegVideo(monitor), SafeVideoDeleter{});
+    }
     else
 #endif
         vid = std::shared_ptr<GStreamerVideo>(new GStreamerVideo(monitor), SafeVideoDeleter{});
@@ -313,6 +324,18 @@ void VideoPool::releaseVideoBatch(std::vector<VideoPtr>& videos, int monitor, in
     videos.clear(); // Clear the caller's vector since we moved the contents
 }
 
+
+void VideoPool::cleanupMonitor(int monitor) {
+    auto found = pools_.find(monitor);
+    if (found == pools_.end()) return;
+    std::vector<int> lists;
+    for (auto& [id, pool] : found->second) {
+        pool.markedForCleanup = true;
+        lists.push_back(id);
+    }
+    for (int id : lists) erasePoolIfIdle(monitor, id);
+}
+
 void VideoPool::cleanup(int monitor, int listId) {
     if (shuttingDown_) return;
 
@@ -410,4 +433,12 @@ void VideoPool::reset(int monitor, int listId) {
         std::to_string(pool.retireOnRelease.size()) +
         " active instance(s): " +
         poolStateStr(monitor, listId, pool));
+}
+
+bool VideoPool::hasRetiringVideos(int monitor) {
+#ifdef RETROFE_HAVE_FFMPEG
+    return FFmpegVideo::pendingRetirements(monitor) != 0;
+#else
+    return false;
+#endif
 }

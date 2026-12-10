@@ -1,5 +1,6 @@
 #include "EGLVideoInterop.h"
 #include "GStreamerEGLPitch.h"
+#include "DmaBufImport.h"
 #include "../Utility/Log.h"
 #include "../SDL.h"
 #include <EGL/egl.h>
@@ -42,13 +43,14 @@ GLuint compile(GLenum type, const char* source) {
 struct Frame {
     GstVideoInfoDmaDrm drm{};
     int width = 0, height = 0;
+    int planeCount = 0;
     SDL_Rect crop{};
     std::string colorDefaults;
-    std::vector<EGLint> attrs;
+    DmaBufAttributeList<EGLint> attrs;
     explicit Frame(const EGLDmaBufFrame& f) {
         ensure(f.owner && f.width > 0 && f.height > 0 && f.planeCount > 0 && f.planeCount <= 4,
                "invalid native DMA-BUF frame");
-        width = f.width; height = f.height; crop = f.crop;
+        width = f.width; height = f.height; crop = f.crop; planeCount = f.planeCount;
         ensure(crop.x >= 0 && crop.y >= 0 && crop.w > 0 && crop.h > 0 &&
             int64_t(crop.x)+crop.w <= width && int64_t(crop.y)+crop.h <= height, "invalid native crop");
         drm.drm_fourcc = f.fourcc; drm.drm_modifier = f.planes[0].modifier;
@@ -62,8 +64,8 @@ struct Frame {
             const auto& p=f.planes[i];
             ensure(p.fd>=0 && p.offset>=0 && p.pitch>0 && p.modifier==drm.drm_modifier,
                    "invalid or mixed-modifier DMA-BUF planes");
-            attrs.insert(attrs.end(),{fd[i],p.fd,off[i],p.offset,pitch[i],p.pitch,
-                low[i],static_cast<EGLint>(p.modifier),high[i],static_cast<EGLint>(p.modifier>>32)});
+            attrs.insert(attrs.end(),{fd[i],p.fd,off[i],p.offset,pitch[i],p.pitch});
+            appendDmaBufModifierAttributes(attrs, low[i], high[i], p.modifier);
         }
         attrs.insert(attrs.end(),{EGL_YUV_COLOR_SPACE_HINT_EXT,f.bt709?EGL_ITU_REC709_EXT:EGL_ITU_REC601_EXT,
             EGL_SAMPLE_RANGE_HINT_EXT,f.fullRange?EGL_YUV_FULL_RANGE_EXT:EGL_YUV_NARROW_RANGE_EXT});
@@ -79,7 +81,7 @@ struct Frame {
         ensure(meta && meta->width && meta->height && meta->width <= INT_MAX && meta->height <= INT_MAX,
                "missing/invalid DMA-BUF allocation metadata");
         ensure(meta->n_planes > 0 && meta->n_planes <= 4, "EGL import supports at most four storage planes");
-        width = meta->width; height = meta->height;
+        width = meta->width; height = meta->height; planeCount = meta->n_planes;
         crop = {0, 0, drm.vinfo.width, drm.vinfo.height};
         if (auto* c = gst_buffer_get_video_crop_meta(buffer)) {
             ensure(c->x <= INT_MAX && c->y <= INT_MAX && c->width <= INT_MAX && c->height <= INT_MAX, "crop overflow");
@@ -104,7 +106,8 @@ struct Frame {
             ensure(base <= INT_MAX && skip <= INT_MAX - base && meta->stride[i] > 0, "invalid plane pitch/FD offset");
             const int planePitch = gstreamerEGLPlanePitch(gst_video_format_get_info(meta->format), i, meta->stride[i]);
             attrs.insert(attrs.end(), {fd[i],gst_dmabuf_memory_get_fd(memory),off[i],static_cast<EGLint>(base+skip),
-                pitch[i],planePitch,low[i],static_cast<EGLint>(drm.drm_modifier & 0xffffffffu),high[i],static_cast<EGLint>(drm.drm_modifier >> 32)});
+                pitch[i],planePitch});
+            appendDmaBufModifierAttributes(attrs, low[i], high[i], drm.drm_modifier);
         }
         GstVideoInfo ordinary{};
         ensure(gst_video_info_dma_drm_to_video_info(&drm, &ordinary), "unknown DRM pixel format");
@@ -333,6 +336,7 @@ struct EGLVideoInterop::Impl {
     PFNEGLCLIENTWAITSYNCKHRPROC waitSync = nullptr;
     PFNEGLDESTROYSYNCKHRPROC destroySync = nullptr;
 
+    bool modifierExtension = false;
     bool ready = false;
     std::string error = "EGL opengles2 renderer required";
     std::string lastColorDefaults;
@@ -457,9 +461,11 @@ struct EGLVideoInterop::Impl {
 
     bool supports(const Frame& frame)
     {
-        return queryModifierSupport(
-            display, queryModifiers,
-            {frame.drm.drm_fourcc, frame.drm.drm_modifier});
+        return supportsDmaBufImport(frame.drm.drm_modifier, frame.planeCount,
+            modifierExtension && queryModifiers, [&] {
+                return queryModifierSupport(display, queryModifiers,
+                    {frame.drm.drm_fourcc, frame.drm.drm_modifier});
+            });
     }
 
     void resize(int w, int h)
@@ -573,12 +579,14 @@ EGLVideoInterop::EGLVideoInterop(SDL_Renderer* renderer) : impl_(std::make_uniqu
         ensure(p.display != EGL_NO_DISPLAY,"no EGL display");
         const char* e=eglQueryString(p.display,EGL_EXTENSIONS);
         const std::string ext=std::string(" ")+(e?e:"")+" ";
-        ensure(ext.find(" EGL_EXT_image_dma_buf_import_modifiers ")!=std::string::npos && ext.find(" EGL_KHR_fence_sync ")!=std::string::npos,"EGL modifier import/fence extensions missing");
+        ensure(ext.find(" EGL_EXT_image_dma_buf_import ")!=std::string::npos && ext.find(" EGL_KHR_fence_sync ")!=std::string::npos,"EGL DMA-BUF import/fence extensions missing");
+        p.modifierExtension = ext.find(" EGL_EXT_image_dma_buf_import_modifiers ")!=std::string::npos;
 #define LOAD(member, type, name) p.member=reinterpret_cast<type>(eglGetProcAddress(name)); ensure(p.member,name)
         LOAD(createImage,PFNEGLCREATEIMAGEKHRPROC,"eglCreateImageKHR");
         LOAD(destroyImage,PFNEGLDESTROYIMAGEKHRPROC,"eglDestroyImageKHR");
         LOAD(imageTarget,PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,"glEGLImageTargetTexture2DOES");
-        LOAD(queryModifiers,PFNEGLQUERYDMABUFMODIFIERSEXTPROC,"eglQueryDmaBufModifiersEXT");
+        if (p.modifierExtension)
+            p.queryModifiers=reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(eglGetProcAddress("eglQueryDmaBufModifiersEXT"));
         LOAD(createSync,PFNEGLCREATESYNCKHRPROC,"eglCreateSyncKHR");
         LOAD(waitSync,PFNEGLCLIENTWAITSYNCKHRPROC,"eglClientWaitSyncKHR");
         LOAD(destroySync,PFNEGLDESTROYSYNCKHRPROC,"eglDestroySyncKHR");

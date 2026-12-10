@@ -31,10 +31,14 @@ public:
     std::string_view filePath();
 
     static void cleanupTextureCache();
+    static void cleanupTextureCache(int monitor);
     static void shutdownAsyncIO();
     // Main-thread barrier for both file reads and image decoding.
     static void waitForAsyncLoads();
     bool hasLoadedImage() const { return status_ == LoadStatus::Ready; }
+    bool isOpaqueFullLayoutCover(int layoutW, int layoutH) const override;
+    bool isSolidBlackFullLayoutCover(int layoutW, int layoutH) const override;
+    bool appendRenderState(uint64_t& hash) const override;
 
     bool recycleAsImage(const std::string& newFilePath, const std::string& newAltPath = "") override;
 
@@ -52,6 +56,8 @@ private:
         std::vector<SharedSurface> animatedSurfaces;
         std::vector<int> frameDelays;
         int w = 0, h = 0;
+        bool isOpaque = false;
+        bool isSolidBlack = false;
         bool success = false;
     };
 
@@ -65,6 +71,8 @@ private:
         std::vector<int> frameDelays;
         int w = 0;
         int h = 0;
+        bool isOpaque = false;
+        bool isSolidBlack = false;
     };
 
     struct PathCache {
@@ -122,6 +130,8 @@ private:
     bool useTextureCaching_;
     bool isUsingCachedStaticTexture_ = false;
     bool isUsingCachedSurfaces_ = false;
+    bool isOpaque_ = false;
+    bool isSolidBlack_ = false;
 
     static PathCache pathCache_;
     static std::unordered_map<PathCache::CacheKey, CachedImage, PathCache::CacheKeyHash> textureCache_;

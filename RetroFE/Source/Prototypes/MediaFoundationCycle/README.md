@@ -4,13 +4,13 @@ This standalone SDL3 program rapidly switches local videos and records time to t
 
 ## Build
 
-Requirements: Windows x64, Visual Studio 2022 C++ tools, SDL3 CMake package, GStreamer MSVC x64 development/runtime SDK, and an MSVC-compatible shared FFmpeg SDK. The paths below match this workstation; set the three paths for another installation.
+Requirements: Windows x64, Visual Studio 2022 C++ tools, SDL3 CMake package, GStreamer MSVC x64 development/runtime SDK, and an MSVC-compatible shared FFmpeg SDK. Run from Source and adjust the SDK paths for your installation.
 
 ```powershell
 cmake -S Prototypes/MediaFoundationCycle -B Prototypes/MediaFoundationCycle/build -A x64 `
-  -DSDL3_DIR=C:/Users/ohmys/source/repos/RetroFE/RetroFE/Build/deps/SDL3-3.4.12/cmake `
+  "-DSDL3_DIR=$PWD/../Build/deps/SDL3-3.4.16/cmake" `
   -DGSTREAMER_ROOT=C:/gstreamer/1.0/msvc_x86_64 `
-  -DFFMPEG_ROOT=E:/ffmpeg-9.0.2-full_build-shared
+  -DFFMPEG_ROOT=C:/ffmpeg
 cmake --build Prototypes/MediaFoundationCycle/build --config Release --parallel
 ```
 

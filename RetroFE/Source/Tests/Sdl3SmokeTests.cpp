@@ -8,6 +8,7 @@
 #endif
 #ifdef RETROFE_HAVE_FFMPEG
 #include "../Video/FFmpegDmaBuf.h"
+#include "../Video/FFmpegVideo.h"
 #endif
 #include "../SDL.h"
 #include "../Database/Configuration.h"
@@ -262,11 +263,14 @@ void renderChecks(Configuration& config, bool checkPixels) {
 void inputChecks(Configuration& config) {
     for (const auto* key : {"up", "down", "left", "right", "select", "back", "quit"})
         config.setProperty(std::string("controls.") + key, std::string("joy0button0"));
+    config.setProperty("controls.layoutCycle.art", std::string("joy0button1"));
+    config.setProperty("controls.layoutCycle.help", std::string("joy0button2"));
     UserInput input(config);
     require(input.initialize(), "Initialize input bindings");
+    require(input.layoutCycleNames() == std::vector<std::string>{"art", "help"}, "Load named layout bindings");
     SDL_VirtualJoystickDesc desc{};
     SDL_INIT_INTERFACE(&desc);
-    desc.nbuttons = 1;
+    desc.nbuttons = 3;
     desc.name = "RetroFE SDL3 test joystick";
     const auto id = SDL_AttachVirtualJoystick(&desc);
     require(id != 0, "Attach virtual joystick");
@@ -302,6 +306,18 @@ void inputChecks(Configuration& config) {
     }
     input.updateKeystate();
     require(input.keystate(UserInput::KeyCodeSelect), "Unrelated events preserve held input");
+    auto setCycleButton = [&](int button, bool pressed) {
+        require(SDL_SetJoystickVirtualButton(joystick, button, pressed), "Set layout cycle button");
+        SDL_UpdateJoysticks();
+        while (SDL_PollEvent(&event)) input.update(event);
+        input.updateKeystate();
+    };
+    setCycleButton(1, true);
+    require(input.layoutCyclePressed(0) && !input.layoutCyclePressed(1), "First cycle receives a press");
+    input.updateKeystate();
+    require(!input.layoutCyclePressed(0), "Holding a button does not repeat the cycle");
+    setCycleButton(2, true);
+    require(!input.layoutCyclePressed(0) && input.layoutCyclePressed(1), "Named cycle bindings are independent");
     SDL_CloseJoystick(joystick);
     require(SDL_DetachVirtualJoystick(id), "Detach virtual joystick");
     while (SDL_PollEvent(&event)) input.update(event);
@@ -1303,7 +1319,81 @@ void videoLifecycleChecks(const std::string& assets) {
 }
 
 #ifdef RETROFE_HAVE_FFMPEG
+#ifdef RETROFE_HAVE_EGL_DMABUF
+void dmaBufGpuImportChecks() {
+    if (!std::getenv("RETROFE_TEST_DMABUF_IMPORT")) return;
+    auto make=[] { return std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* p) { av_frame_free(&p); }); };
+    AVBufferRef* rawDevice=nullptr;
+    require(av_hwdevice_ctx_create(&rawDevice,AV_HWDEVICE_TYPE_VAAPI,"/dev/dri/renderD128",nullptr,0)>=0,
+        "Create VAAPI import test device");
+    auto unref=[](AVBufferRef* p) { av_buffer_unref(&p); };
+    std::unique_ptr<AVBufferRef,decltype(unref)> device(rawDevice,unref);
+    std::unique_ptr<AVBufferRef,decltype(unref)> frames(av_hwframe_ctx_alloc(device.get()),unref);
+    require(frames!=nullptr,"Allocate VAAPI frames context");
+    auto* hw=reinterpret_cast<AVHWFramesContext*>(frames->data);
+    hw->format=AV_PIX_FMT_VAAPI; hw->sw_format=AV_PIX_FMT_NV12;
+    hw->width=hw->height=64;
+    require(av_hwframe_ctx_init(frames.get())>=0,"Initialize VAAPI frames context");
+    auto source=make(),software=make(),mapped=make();
+    require(av_hwframe_get_buffer(frames.get(),source.get(),0)>=0,"Allocate VAAPI surface");
+    software->format=AV_PIX_FMT_NV12; software->width=software->height=64;
+    require(av_frame_get_buffer(software.get(),32)>=0,"Allocate split-colour upload fixture");
+    for(int y=0;y<64;++y) for(int x=0;x<64;++x)
+        software->data[0][y*software->linesize[0]+x]=x<32?81:41;
+    for(int y=0;y<32;++y) for(int x=0;x<64;x+=2) {
+        software->data[1][y*software->linesize[1]+x]=x<32?90:240;
+        software->data[1][y*software->linesize[1]+x+1]=x<32?240:110;
+    }
+    require(av_hwframe_transfer_data(source.get(),software.get(),0)>=0,"Upload VAAPI fixture");
+    source->colorspace=AVCOL_SPC_SMPTE170M; source->color_range=AVCOL_RANGE_MPEG;
+    mapped->format=AV_PIX_FMT_DRM_PRIME;
+    require(av_hwframe_map(mapped.get(),source.get(),AV_HWFRAME_MAP_READ|AV_HWFRAME_MAP_DIRECT)>=0,
+        "Export actual VAAPI surface as DMA-BUF");
+    auto explicitFrame=ffmpegDmaBufFrame(source,mapped);
+    auto* renderer=SDL::getRenderer(0);
+    EGLVideoInterop interop(renderer);
+    require(interop.available(),interop.reason());
+    for(const auto* frame : {&explicitFrame}) {
+        require(SDL::beginVideoFrame(renderer),"Begin DMA-BUF import test frame");
+        auto* texture=interop.copy(*frame);
+        require(texture!=nullptr,interop.reason());
+        require(SDL_RenderClear(renderer) && SDL_RenderTexture(renderer,texture,nullptr,nullptr),
+            "Draw imported VAAPI surface");
+        int w=0,h=0;
+        require(SDL_GetRenderOutputSize(renderer,&w,&h),"Read import test output dimensions");
+        const auto red=pixel(renderer,w/4,h/2), blue=pixel(renderer,w*3/4,h/2);
+        std::cerr << "modifier=" << frame->planes[0].modifier << " red=" << int(red.r) << "," << int(red.g) << "," << int(red.b) << " blue=" << int(blue.r) << "," << int(blue.g) << "," << int(blue.b) << "\n";
+        require(red.r>red.g+100 && red.r>red.b+100 && blue.b>blue.r+100 && blue.b>blue.g+100,
+            "Exported VAAPI imports preserve split-colour pixels");
+        require(SDL_RenderPresent(renderer),"Present imported VAAPI surface");
+    }
+    std::cout << "VAAPI DMA-BUF pixel checks passed: explicit=0x" << std::hex
+        << explicitFrame.planes[0].modifier << std::dec << "\n";
+}
+#endif
+
 void dmaBufMetadataChecks() {
+    // Exercise the exact attribute and capability policy used by both backends.
+    std::vector<int> attrs{1,2};
+    appendDmaBufModifierAttributes(attrs, 3, 4, kDmaBufImplicitModifier);
+    require(attrs==std::vector<int>({1,2}), "Implicit import omits both modifier attributes");
+    appendDmaBufModifierAttributes(attrs, 3, 4, 0);
+    require(attrs==std::vector<int>({1,2,3,0,4,0}), "Explicit LINEAR retains both attributes");
+    attrs.clear();
+    appendDmaBufModifierAttributes(attrs, 3, 4, 0x0700000000000004ULL);
+    require(attrs==std::vector<int>({3,4,4,0x07000000}), "Tiled modifier preserves both 32-bit halves");
+    int queries=0;
+    auto advertised=[&] { ++queries; return true; };
+    require(supportsDmaBufImport(kDmaBufImplicitModifier,2,false,advertised) && queries==0,
+        "Implicit import requires no modifier extension or enumeration");
+    require(!supportsDmaBufImport(kDmaBufImplicitModifier,4,false,advertised),
+        "Fourth plane still requires modifier extension");
+    require(!supportsDmaBufImport(0,2,false,advertised) && queries==0,
+        "Explicit imports cannot bypass missing modifier support");
+    require(supportsDmaBufImport(0,2,true,advertised) && queries==1,
+        "Explicit LINEAR still uses driver enumeration");
+    require(!supportsDmaBufImport(0x0100000000000002ULL,2,true,[] { return false; }),
+        "Unadvertised explicit tiling is rejected without an implicit retry");
     auto make = [] { return std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* p) { av_frame_free(&p); }); };
     auto source=make(), mapped=make();
     source->hw_frames_ctx=av_buffer_allocz(sizeof(AVHWFramesContext));
@@ -1324,6 +1414,30 @@ void dmaBufMetadataChecks() {
         imported.height==1088 && imported.crop.h==1080 && imported.chromaX==0 && imported.chromaY==1,
         "DMA-BUF adapter preserves multi-FD planes, padding, crop and chroma");
     require(imported.owner.get()==mapped.get(), "DMA-BUF adapter retains mapped-frame ownership");
+    descriptor.objects[0].format_modifier=descriptor.objects[1].format_modifier=kDmaBufImplicitModifier;
+    auto implicit=ffmpegDmaBufFrame(source,mapped);
+    require(implicit.planes[0].modifier==kDmaBufImplicitModifier &&
+        implicit.planes[1].modifier==kDmaBufImplicitModifier && implicit.planes[1].fd==11,
+        "Implicit layout preserves sentinel and separate FDs rather than guessing LINEAR");
+    descriptor.objects[1].format_modifier=0;
+    bool mixedRejected=false;
+    try { ffmpegDmaBufFrame(source,mapped); } catch (const std::exception&) { mixedRejected=true; }
+    require(mixedRejected, "Mixed implicit and explicit planes are rejected");
+    descriptor.objects[0].format_modifier=descriptor.objects[1].format_modifier=0;
+    const auto savedObject=descriptor.objects[0];
+    const auto savedPlane=descriptor.layers[0].planes[0];
+    for(int bad=0;bad<4;++bad) {
+        descriptor.objects[0]=savedObject; descriptor.layers[0].planes[0]=savedPlane;
+        if(bad==0) descriptor.objects[0].fd=-1;
+        if(bad==1) descriptor.layers[0].planes[0].offset=descriptor.objects[0].size;
+        if(bad==2) descriptor.layers[0].planes[0].pitch=0;
+        if(bad==3) descriptor.layers[0].planes[0].offset=-1;
+        bool invalidRejected=false;
+        try { ffmpegDmaBufFrame(source,mapped); }
+        catch (const std::exception& e) { invalidRejected=std::string(e.what()).find("fd=")!=std::string::npos; }
+        require(invalidRejected, "Bad plane metadata stays rejected with detailed diagnostics");
+    }
+    descriptor.objects[0]=savedObject; descriptor.layers[0].planes[0]=savedPlane;
     descriptor.layers[1].planes[0].object_index=2;
     bool rejected=false;
     try { ffmpegDmaBufFrame(source,mapped); } catch (const std::exception&) { rejected=true; }
@@ -1356,6 +1470,9 @@ void dmaBufMetadataChecks() {
     rejected=false;
     try { ffmpegDmaBufFrame(source,mapped); } catch (const std::exception&) { rejected=true; }
     require(rejected, "HDR cannot silently use SDR EGL conversion");
+#ifdef RETROFE_HAVE_EGL_DMABUF
+    dmaBufGpuImportChecks();
+#endif
 }
 #endif
 
@@ -1481,6 +1598,46 @@ void deferredNativeChecks() {
     require(fullSize.size()<=3 && croppedSize.size()<=3, "D3D12 configuration cache bounds wrapper allocations");
 }
 #endif
+
+void ffmpegRetirementChecks() {
+#ifdef RETROFE_HAVE_FFMPEG
+    if (VideoFactory::backend() != "ffmpeg") return;
+    FFmpegVideo::waitForRetirements();
+    // A launch barrier drains retired primary decoders without disposing the
+    // still-owned marquee decoder. It must remain usable afterwards.
+    auto secondary = VideoFactory::createVideo(1, 1, false, -1, nullptr);
+    require(secondary != nullptr, "Secondary video survives primary release barrier");
+    for (int round = 0; round < 3; ++round) {
+        size_t accepted = 0;
+        for (int i = 0; i < 20; ++i) {
+            auto video = VideoFactory::createVideo(0, 1, false, -1, nullptr);
+            if (!video) break;
+            ++accepted;
+            if (const char* file = std::getenv("RETROFE_TEST_MEDIA_A"))
+                require(video->open(file), "Queue media before retiring worker");
+            video.reset();
+            require(FFmpegVideo::pendingRetirements(0) == accepted,
+                "Retirement retains objects until main-thread collection");
+        }
+        require(accepted > 0 && accepted <= 5, "Retirement burst is bounded without frame collection");
+        require(!FFmpegVideo::canCreate(0), "Full retirement budget defers new allocation");
+        FFmpegVideo::waitForRetirements();
+        require(FFmpegVideo::pendingRetirements() == 0 && FFmpegVideo::canCreate(0),
+            "Shutdown drain returns capacity for subsequent session");
+    }
+    require(secondary->initialize(), "Secondary decoder remains usable after release barriers");
+    require(FFmpegVideo::pendingRetirements(1) == 0,
+        "Release barrier does not retire an active secondary decoder");
+    secondary.reset();
+    FFmpegVideo::waitForRetirements();
+    auto video = VideoFactory::createVideo(0, 1, false, -1, nullptr);
+    require(video != nullptr, "Create after retirement drain");
+    std::thread release([video = std::move(video)]() mutable { video.reset(); });
+    release.join();
+    FFmpegVideo::waitForRetirements();
+    require(FFmpegVideo::pendingRetirements() == 0, "Off-main release is disposed and drained on main");
+#endif
+}
 
 void ffmpegContractChecks() {
     const char* first = std::getenv("RETROFE_TEST_MEDIA_A");
@@ -1730,6 +1887,152 @@ void imageAsyncIOChecks(Configuration& config) {
     };
     saveImage(redPath, 255, 0);
     saveImage(greenPath, 0, 255);
+    {
+        const auto layoutPath = directory / "layouts" / "cycle";
+        std::filesystem::create_directories(layoutPath);
+        const auto xml = layoutPath / "layout.xml";
+        std::ofstream(xml) << R"(<layout width="64" height="64">
+          <cycle name="art" states="red,green,hidden"/>
+          <image src="../../red.png" x="0" y="0" width="64" height="64" alpha="1">
+            <onCycle name="art" state="red"><set duration="0"><animate type="alpha" to="1"/></set></onCycle>
+            <onCycle name="art" state="green,hidden"><set duration="0"><animate type="alpha" to="0"/></set></onCycle>
+          </image>
+          <image src="../../green.png" x="0" y="0" width="64" height="64" alpha="0">
+            <onCycle name="art" state="green"><set duration="0"><animate type="alpha" to="1"/></set></onCycle>
+            <onCycle name="art" state="red,hidden"><set duration="0"><animate type="alpha" to="0"/></set></onCycle>
+          </image>
+        </layout>)";
+        const auto savedPath = Configuration::absolutePath;
+        Configuration::absolutePath = directory.string();
+        FontCache cache;
+        PageBuilder builder("cycle", "layout", config, &cache);
+        std::unique_ptr<Page> cyclePage(builder.buildPage());
+        require(cyclePage != nullptr, "Build a layout with a named cycle");
+        cyclePage->allocateGraphicsMemory();
+        for (int i = 0; i < 3; ++i) {
+            Image::waitForAsyncLoads();
+            cyclePage->pumpGraphicsPreparation();
+        }
+        auto* renderer = SDL::getRenderer(0);
+        auto assertColor = [&](int red, int green) {
+            cyclePage->update(0.05f);
+            require(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) && SDL_RenderClear(renderer),
+                "Clear cycle capture");
+            cyclePage->draw(0);
+            const auto color = pixel(renderer, 32, 32);
+            require(std::abs(color.r - red) < 10 && std::abs(color.g - green) < 10,
+                "Cycle state controls ordinary layout image alpha");
+        };
+        require(!cyclePage->advanceLayoutCycle("unknown"), "Unknown layout cycle is ignored");
+        assertColor(255, 0);
+        require(cyclePage->advanceLayoutCycle("art"), "Advance to green");
+        assertColor(0, 255);
+        require(cyclePage->advanceLayoutCycle("art"), "Advance to hidden");
+        assertColor(0, 0);
+        require(cyclePage->advanceLayoutCycle("art"), "Wrap to red");
+        assertColor(255, 0);
+        cyclePage.reset();
+        Configuration::absolutePath = savedPath;
+        std::filesystem::remove(xml);
+        std::filesystem::remove(layoutPath);
+        std::filesystem::remove(layoutPath.parent_path());
+    }
+    {
+        const auto layoutPath = directory / "layouts" / "cycle_dynamic";
+        std::filesystem::create_directories(layoutPath);
+        const auto xml = layoutPath / "layout.xml";
+        std::ofstream(xml) << R"(<layout width="64" height="64">
+          <cycle name="scores" states="off,global,local" idleDelay="1.0" idleHold="2.0" idleRest="3.0" resetOnScroll="true" pauseDuringGame="true"/>
+          <cycle name="mainovl" states="off,shown" idleDelay="10.0" resetOnGameEnter="true"/>
+          <image src="../../red.png" x="0" y="0" width="64" height="64" alpha="0">
+            <onCycle name="scores" state="global"><set duration="0"><animate type="alpha" to="1"/></set></onCycle>
+            <onCycle name="scores" state="off,local"><set duration="0"><animate type="alpha" to="0"/></set></onCycle>
+          </image>
+          <image src="../../green.png" x="0" y="0" width="64" height="64" alpha="0">
+            <onCycle name="scores" state="local"><set duration="0"><animate type="alpha" to="1"/></set></onCycle>
+            <onCycle name="scores" state="off,global"><set duration="0"><animate type="alpha" to="0"/></set></onCycle>
+          </image>
+          <image src="../../green.png" x="0" y="0" width="16" height="16" alpha="0">
+            <onCycle name="mainovl" state="shown"><set duration="0"><animate type="alpha" to="1"/></set></onCycle>
+            <onCycle name="mainovl" state="off"><set duration="0"><animate type="alpha" to="0"/></set></onCycle>
+          </image>
+        </layout>)";
+        const auto savedPath = Configuration::absolutePath;
+        Configuration::absolutePath = directory.string();
+        FontCache cache;
+        PageBuilder builder("cycle_dynamic", "layout", config, &cache);
+        std::unique_ptr<Page> dynPage(builder.buildPage());
+        require(dynPage != nullptr, "Build layout with dynamic cycles");
+        dynPage->allocateGraphicsMemory();
+        for (int i = 0; i < 3; ++i) {
+            Image::waitForAsyncLoads();
+            dynPage->pumpGraphicsPreparation();
+        }
+        auto* renderer = SDL::getRenderer(0);
+        auto assertDynamicColors = [&](int red, int green, int cornerRed, int cornerGreen, const char* msg) {
+            dynPage->update(0.01f);
+            require(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) && SDL_RenderClear(renderer),
+                "Clear dynamic cycle capture");
+            dynPage->draw(0);
+            int outputW = 0, outputH = 0;
+            require(SDL_GetCurrentRenderOutputSize(renderer, &outputW, &outputH), "Query dynamic cycle output size");
+            const auto center = pixel(renderer, 48 * outputW / 64, 48 * outputH / 64);
+            const auto corner = pixel(renderer, 8 * outputW / 64, 8 * outputH / 64);
+            const std::string err = std::string(msg) + " center=(" + std::to_string(int(center.r)) + "," +
+                std::to_string(int(center.g)) + ") corner=(" + std::to_string(int(corner.r)) + "," +
+                std::to_string(int(corner.g)) + ")";
+            require(std::abs(center.r - red) < 10 && std::abs(center.g - green) < 10 &&
+                    std::abs(corner.r - cornerRed) < 10 && std::abs(corner.g - cornerGreen) < 10, err.c_str());
+        };
+        // 1. Before 1.0 s idleDelay: remains off
+        dynPage->update(0.5f);
+        assertDynamicColors(0, 0, 0, 0, "Dynamic cycle stays off before idleDelay");
+        // 2. After 1.0 s: transitions to global
+        dynPage->update(0.6f);
+        assertDynamicColors(255, 0, 255, 0, "Dynamic cycle transitions to global after idleDelay");
+        // 3. After 2.0 s idleHold: transitions to local
+        dynPage->update(2.1f);
+        assertDynamicColors(0, 255, 0, 255, "Dynamic cycle transitions to local after idleHold");
+        // 4. Pause during game: stays pinned on local
+        dynPage->setIsLaunched(true);
+        dynPage->update(5.0f);
+        assertDynamicColors(0, 255, 0, 255, "Dynamic cycle pauses while game is launched");
+        // 5. Resume after game exit: after idleHold wraps to off and waits idleRest (3.0s, not 1.0s)
+        dynPage->setIsLaunched(false);
+        dynPage->update(2.1f);
+        assertDynamicColors(0, 0, 0, 0, "Dynamic cycle wraps to off after idleHold");
+        dynPage->update(1.5f);
+        assertDynamicColors(0, 0, 0, 0, "Dynamic cycle still off before 3.0s idleRest elapses");
+        dynPage->update(1.7f);
+        assertDynamicColors(255, 0, 255, 0, "Dynamic cycle returns to global after idleRest");
+        // 6. Manual override holds state without auto-advancing
+        require(dynPage->advanceLayoutCycle("scores"), "Manual advance to local");
+        dynPage->update(10.0f);
+        assertDynamicColors(0, 255, 0, 255, "Manual override holds local against idle timer");
+        // 7. Manual toggle stays pinned across scrolls; manual off holds until scroll re-arms dynamic; auto-shown resets on scroll
+        dynPage->highlightExit();
+        assertDynamicColors(0, 255, 0, 255, "Manually toggled local stays pinned on scroll");
+        require(dynPage->advanceLayoutCycle("scores"), "Manual advance back to off");
+        dynPage->update(5.0f);
+        assertDynamicColors(0, 0, 0, 0, "Manual off holds against idle timer on same game");
+        dynPage->highlightExit();
+        dynPage->update(1.1f);
+        assertDynamicColors(255, 0, 255, 0, "Scroll after manual off re-arms dynamic cycle to global");
+        dynPage->highlightExit();
+        assertDynamicColors(0, 0, 0, 0, "Auto-shown global resets to off on scroll");
+        dynPage->update(1.1f);
+        assertDynamicColors(255, 0, 255, 0, "Dynamic cycle resumes auto-advance after scroll reset");
+        // 8. resetOnGameEnter resets main screen overlay on enterGame
+        require(dynPage->advanceLayoutCycle("mainovl"), "Manual advance mainovl to shown");
+        assertDynamicColors(255, 0, 0, 255, "mainovl shown before enterGame");
+        dynPage->enterGame();
+        assertDynamicColors(255, 0, 255, 0, "enterGame resets resetOnGameEnter cycle to off without touching scores");
+        dynPage.reset();
+        Configuration::absolutePath = savedPath;
+        std::filesystem::remove(xml);
+        std::filesystem::remove(layoutPath);
+        std::filesystem::remove(layoutPath.parent_path());
+    }
     require(SDL_SaveFile(corruptPath.c_str(), "not an image", 12), "Save corrupt fixture");
     auto settle = [&](Image& image) {
         // Each pass must cover I/O and decoding; another pass allows alt-file submission.
@@ -1814,6 +2117,98 @@ void imageAsyncIOChecks(Configuration& config) {
 
 // Optional measurement mode: keep the renderer identical for CPU/GPU decode.
 // Measure through SDL_RenderPresent and report observations without timing limits.
+// Exercise the real generation-reset path, including active selected-pipeline
+// adoption and competing neighbour startups. Use animated, distinct-path files:
+// a PLAYING state alone does not prove that the selected preview is advancing.
+void playlistHandoffChecks(Configuration& config, const std::string& directory) {
+    gst_init(nullptr, nullptr);
+    GlibLoop::instance().start();
+    config.setProperty("collections.handoff.media.video", directory);
+    CollectionInfo collection(config, "handoff", "", "", "", "");
+    std::vector<Item> storage(6);
+    std::vector<Item*> playlists[2];
+    for (int i = 0; i < 6; ++i) {
+        storage[i].name = storage[i].title = "clip" + std::to_string(i);
+        storage[i].collectionInfo = &collection;
+        playlists[i / 3].push_back(&storage[i]);
+    }
+    {
+        Page page(config, 64, 64);
+        ScrollingList list(config, page, false, false, false, false, nullptr, "", "null", "video", false);
+        list.collectionName = "handoff";
+        list.setSelectedIndex(1);
+        auto* points = new std::vector<ViewInfo*>;
+        auto events = std::make_shared<std::vector<std::shared_ptr<AnimationEvents>>>();
+        for (int i = 0; i < 3; ++i) {
+            auto* view = new ViewInfo;
+            view->Width = view->Height = 64;
+            view->X = view->Y = 0;
+            view->Alpha = 1;
+            points->push_back(view);
+            events->push_back(std::make_shared<AnimationEvents>());
+        }
+        list.setPoints(points, events);
+        list.setItems(&playlists[0]);
+        list.allocateSpritePoints();
+        auto* renderer = SDL::getRenderer(0);
+        for (int trial = 0; trial < 13; ++trial) {
+            if (trial) {
+                // Coalesce new requests while previous startups/drains are
+                // still pending, then settle without requiring a scroll.
+                if (trial % 4 == 0) {
+                    for (int reset = 0; reset < 8; ++reset) {
+                        list.setItems(&playlists[reset % 2]);
+                        list.reallocateSpritePoints(Page::VideoPoolPolicy::Reset);
+                        for (auto* c : list.getComponents()) c->update(0.001f);
+                        SDL_Delay(1);
+                    }
+                }
+                // Adjacent trials intentionally reuse the same selected URI.
+                list.setItems(&playlists[(trial / 2) % 2]);
+                list.reallocateSpritePoints(Page::VideoPoolPolicy::Reset);
+            }
+            auto components = list.getComponents();
+            auto* selected = dynamic_cast<VideoComponent*>(components[1]);
+            require(selected != nullptr, "Playlist selected slot resolves a video");
+            const bool delayedAlpha = trial % 3 == 1;
+            selected->baseViewInfo.Alpha = delayedAlpha ? 0 : 1;
+            std::set<uint64_t> frames;
+            const auto start = SDL_GetTicksNS();
+            while (SDL_GetTicksNS() - start < 10000000000ULL) {
+                const auto elapsed = SDL_GetTicksNS() - start;
+                SDL_PumpEvents();
+                if (elapsed > 250000000ULL) selected->baseViewInfo.Alpha = 1;
+                for (auto* c : components) c->update(0.005f);
+                require(SDL::startVideoFrame(renderer), "Start playlist frame");
+                for (auto* c : components) c->prepareVideoFrame();
+                require(SDL::submitVideoFrame(renderer), "Submit playlist transfers");
+                require(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) && SDL_RenderClear(renderer), "Clear playlist frame");
+                selected->draw();
+                if (elapsed > 600000000ULL) {
+                    auto* surface = SDL_RenderReadPixels(renderer, nullptr);
+                    require(surface != nullptr, "Read selected playlist frames");
+                    uint64_t hash = 1469598103934665603ULL;
+                    for (int y = 0; y < surface->h; ++y) {
+                        const auto* row = static_cast<const unsigned char*>(surface->pixels) + y * surface->pitch;
+                        for (int x = 0; x < surface->w * SDL_BYTESPERPIXEL(surface->format); ++x)
+                            hash = (hash ^ row[x]) * 1099511628211ULL;
+                    }
+                    SDL_DestroySurface(surface);
+                    frames.insert(hash);
+                }
+                require(SDL_RenderPresent(renderer), "Present playlist frame");
+                if (elapsed >= 1800000000ULL && selected->isPlaying() && frames.size() >= 3) break;
+                SDL_Delay(5);
+            }
+            std::cout << "PLAYLIST_HANDOFF trial=" << trial << " delayed_alpha=" << delayedAlpha
+                << " playing=" << selected->isPlaying() << " distinct_frames=" << frames.size() << std::endl;
+            require(selected->isPlaying() && frames.size() >= 3, "Selected video advances after playlist reset without scrolling");
+        }
+    }
+    GStreamerVideo::waitForControlTasks();
+    GlibLoop::instance().stop();
+}
+
 void componentStartupBenchmark(Configuration& config, const std::string& file, const std::string& alternate) {
     gst_init(nullptr, nullptr);
     Page page(config, 64, 64);
@@ -1996,6 +2391,7 @@ int main(int argc, char** argv) {
     const bool componentBenchmark = argc > 3 && std::string(argv[3]) == "--component-startup-benchmark";
     const bool benchmark = componentBenchmark || (argc > 3 && std::string(argv[3]) == "--startup-benchmark");
     const bool videoOnly = argc > 3 && std::string(argv[3]) == "--video-only";
+    const bool playlistHandoff = argc > 3 && std::string(argv[3]) == "--playlist-handoff";
     if (!hardware && !benchmark) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
 #ifdef _WIN32
     const char* hardwareRenderer = std::getenv("RETROFE_TEST_RENDERER");
@@ -2006,7 +2402,7 @@ int main(int argc, char** argv) {
 #endif
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
     Configuration config;
-    config.setProperty("log", std::string(benchmark ? "DEBUG,INFO,WARNING,ERROR" : "INFO,WARNING,ERROR"));
+    config.setProperty("log", std::string(benchmark || playlistHandoff ? "DEBUG,INFO,WARNING,ERROR" : "INFO,WARNING,ERROR"));
     require(Logger::initialize(hardware ? "sdl3-hardware-runtime.log" : "sdl3-software-runtime.log", &config), "Initialize runtime log");
     config.setProperty("SDLRenderDriver", std::string(hardware || benchmark ? hardwareRenderer : "software"));
     config.setProperty("HardwareVideoAccel", hardware);
@@ -2021,6 +2417,13 @@ int main(int argc, char** argv) {
     config.setProperty("hideMouse", false);
     config.setProperty("vSync", false);
     config.setProperty("layoutScaleMode", std::string("stretch"));
+    if (playlistHandoff) {
+        require(argc > 4 && SDL::initialize(config), "Initialize playlist handoff renderer");
+        playlistHandoffChecks(config, argv[4]);
+        require(SDL::deInitialize(true), "Shutdown playlist handoff renderer");
+        Logger::deInitialize();
+        return EXIT_SUCCESS;
+    }
     if (composite) {
         compositeBenchmark(config);
         Logger::deInitialize();
@@ -2057,6 +2460,7 @@ int main(int argc, char** argv) {
 #endif
         videoLifecycleChecks(argv[1]);
         ffmpegContractChecks();
+    ffmpegRetirementChecks();
         pooledPerspectiveChecks();
         const std::string file = std::string(argv[1]) + "/layouts/Arcades/video/splash.mp4";
         if (hardware) concurrentVideoChecks(file);
@@ -2075,6 +2479,7 @@ int main(int argc, char** argv) {
     }
     imageAsyncIOChecks(config);
     ffmpegContractChecks();
+    ffmpegRetirementChecks();
     pooledPerspectiveChecks();
 #ifdef _WIN32
     d3d11RendererChecks();

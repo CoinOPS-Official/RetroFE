@@ -1,5 +1,6 @@
 #pragma once
 #include "EGLVideoInterop.h"
+#include "DmaBufImport.h"
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -7,6 +8,7 @@ extern "C" {
 }
 #include <climits>
 #include <stdexcept>
+#include <sstream>
 
 // Pure metadata adapter; never maps pixels or takes ownership of borrowed FDs.
 inline EGLDmaBufFrame ffmpegDmaBufFrame(const std::shared_ptr<AVFrame>& source, const std::shared_ptr<AVFrame>& mapped) {
@@ -51,8 +53,17 @@ inline EGLDmaBufFrame ffmpegDmaBufFrame(const std::shared_ptr<AVFrame>& source, 
             const auto& plane=layer.planes[i];
             require(plane.object_index>=0 && plane.object_index<drm.nb_objects, "invalid DMA-BUF object index");
             const auto& object=drm.objects[plane.object_index];
-            require(object.fd>=0 && plane.offset>=0 && plane.offset<=INT_MAX && size_t(plane.offset)<object.size &&
-                plane.pitch>0 && plane.pitch<=INT_MAX && object.format_modifier!=((uint64_t(1)<<56)-1), "invalid DMA-BUF plane/modifier");
+            if (object.fd<0 || plane.offset<0 || plane.offset>INT_MAX || size_t(plane.offset)>=object.size ||
+                plane.pitch<=0 || plane.pitch>INT_MAX) {
+                std::ostringstream why;
+                why << "invalid DMA-BUF plane: layer=" << l << " plane=" << i
+                    << " object=" << plane.object_index << " fd=" << object.fd
+                    << " size=" << object.size << " offset=" << plane.offset
+                    << " pitch=" << plane.pitch << " modifier=0x" << std::hex << object.format_modifier;
+                throw std::runtime_error(why.str());
+            }
+            require(out.planeCount==0 || object.format_modifier==out.planes[0].modifier,
+                "mixed DMA-BUF plane modifiers");
             out.planes[out.planeCount++]={object.fd,int(plane.offset),int(plane.pitch),object.format_modifier};
         }
     }

@@ -24,19 +24,32 @@
 #include "../../Utility/Utils.h"
 #include "../../SDL.h"
 #include "../Font.h"
+#include "../GeometryBatch.h"
 #include "../TextEngineAtlas.h"
-#include <fstream>
-#include <sstream>
-#include <vector>
-#include <iostream>
 #include <algorithm>
-#include <numeric>
-#include <string_view>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <sstream>
+#include <string_view>
+#include <vector>
 
 namespace {
 	constexpr float kNoDataHoldSeconds = 3.0f;
 	constexpr float kNoDataFadeSeconds = 0.6f;
+
+	const std::array<std::string, 3> kNoDataLines = {
+		"LOCAL SCORES NOT AVAILABLE",
+		"OR NOT YET SUPPORTED",
+		"FOR THIS GAME"
+	};
+
+	const HighScoreView& emptyHighScoreView() {
+		static const HighScoreView empty;
+		return empty;
+	}
 
 	LocalScoreQuery localScoreQuery(const Item* item) {
 		if (!item) return {};
@@ -48,32 +61,29 @@ namespace {
 		};
 	}
 
-	static void setAtlasTextColor(FontManager* font, SDL_Color color) {
-		if (font) font->setColor(color);
+	SDL_Color applyAlphaScale(SDL_Color c, float alphaScale) {
+		const float clamped = std::clamp(alphaScale, 0.0f, 1.0f);
+		c.a = static_cast<Uint8>(std::lround(static_cast<float>(c.a) * clamped));
+		return c;
 	}
-
 } // namespace
 
-	float ReloadableHiscores::measureTextWidthExact(FontManager* font,
-		const std::string& text, float scale) const {
-		if (!font || text.empty()) return 0.0f;
-		const float targetHeight = scale * font->getMaxHeight();
-		const auto* mip = font->getMipLevelForHeight(targetHeight);
-		if (!mip || mip->height <= 0) return 0.0f;
-		auto* engine = font->getTextEngineAtlas(mip);
-		if (!engine) return 0.0f;
-		float width = 0.0f;
-		const float glyphScale = targetHeight / mip->height;
-		return engine->measure(text, glyphScale, width, glyphScale < 1.f, baseViewInfo.LetterSpacing) ? width : 0.0f;
-	}
+const HighScoreView& ReloadableHiscores::currentView_() const {
+	return highScoreTablePtr_ ? *highScoreTablePtr_ : emptyHighScoreView();
+}
 
-	void ReloadableHiscores::renderAtlasText(SDL_Renderer* renderer, FontManager* font,
-		const FontManager::MipLevel* mip, const std::string& text,
-		float x, float y, float scale) const {
-		if (!renderer || !font || !mip || text.empty()) return;
-		if (auto* engine = font->getTextEngineAtlas(mip))
-			engine->draw(text, x, std::round(y), scale, font->getColor(), scale < 1.f, baseViewInfo.LetterSpacing);
-	}
+float ReloadableHiscores::measureTextWidthExact(FontManager* font,
+	const std::string& text, float scale) const {
+	if (!font || text.empty()) return 0.0f;
+	const float targetHeight = scale * font->getMaxHeight();
+	const auto* mip = font->getMipLevelForHeight(targetHeight);
+	if (!mip || mip->height <= 0) return 0.0f;
+	auto* engine = font->getTextEngineAtlas(mip);
+	if (!engine) return 0.0f;
+	float width = 0.0f;
+	const float glyphScale = targetHeight / mip->height;
+	return engine->measure(text, glyphScale, width, glyphScale < 1.f, baseViewInfo.LetterSpacing) ? width : 0.0f;
+}
 
 ReloadableHiscores::ReloadableHiscores(Configuration& config, std::string textFormat,
 	Page& p, int displayOffset, FontManager* font, float scrollingSpeed, float startTime,
@@ -103,33 +113,18 @@ ReloadableHiscores::ReloadableHiscores(Configuration& config, std::string textFo
 	, showingNoData_(false)
 	, noDataElapsed_(0.0f)
 	, wasComponentVisible_(false)
-	, lastScale_(0.0f)
-	, lastPaddingBetweenColumns_(0.0f)
-	, cacheValid_(false)
-	, cachedTableIndex_(std::numeric_limits<size_t>::max())
-	, cachedTotalTableWidth_(0.0f)
-	, visibleColumnIndices_()
 	, cachedViewWidth_(-1.0f)
 	, cachedBaseFontSize_(-1.0f)
-	, lastComputedDrawableHeight_(0.0f)
-	, lastComputedRowPadding_(0.0f)
 	, lastSelectedItem_(nullptr)
 	, lastSelectedGame_()
 	, lastRenderedRevision_(0)
-	, highScoreTable_()
-	, headerTexture_(nullptr)
-	, tableRowsTexture_(nullptr)
 	, previousTableTexture_(nullptr)
 	, compositeTexture_(nullptr)
 	, compositeTextureWidth_(0)
-	, compositeTextureHeight_(0)
-	, tableRowsTextureHeight_(0)
-	, headerTextureHeight_(0) {
-	// Parse the excluded columns
+	, compositeTextureHeight_(0) {
 	std::vector<std::string> excludedColumnsVec;
 	Utils::listToVector(excludedColumns_, excludedColumnsVec, ',');
 
-	// Trim whitespace, convert to lowercase, and populate the unordered_set
 	for (auto& colName : excludedColumnsVec) {
 		colName = Utils::trimEnds(colName);
 		if (!colName.empty()) {
@@ -140,252 +135,33 @@ ReloadableHiscores::ReloadableHiscores(Configuration& config, std::string textFo
 	allocateGraphicsMemory();
 }
 
-
-
-ReloadableHiscores::~ReloadableHiscores(){
+ReloadableHiscores::~ReloadableHiscores() {
 	freeGraphicsMemory();
-	//deInitializeFonts();
 }
-
-
 
 bool ReloadableHiscores::update(float dt) {
 	return updatePages_(dt);
-#if 0
-	if (tableCrossfading_) {
-		tableCrossfadeTimer_ += dt;
-		needsRedraw_ = true;
-		if (tableCrossfadeTimer_ >= tableCrossfadeDuration_) cancelTableTransition_();
-	}
-
-	Item* selectedItem = page.getSelectedItem(displayOffset_);
-	if (selectedItem && selectedItem == lastSelectedItem_ &&
-		!(newItemSelected || (newScrollItemSelected && getMenuScrollReload()))) {
-		const uint64_t revision = LocalHiScores::getInstance().getRevision(localScoreQuery(selectedItem));
-		if (revision != lastRenderedRevision_) {
-			cancelTableTransition_();
-			HighScoreSnapshot snapshot = LocalHiScores::getInstance().getTable(localScoreQuery(selectedItem));
-			LOG_INFO("ReloadableHiscores", "High score redraw requested for " + selectedItem->name + ".");
-			highScoreTable_ = std::move(snapshot.view);
-			lastRenderedRevision_ = snapshot.revision;
-			currentTableIndex_ = 0;
-			tableDisplayTimer_ = 0.0f;
-			cacheValid_ = false;
-			reloadTexture(true);
-		}
-	}
-
-	if (waitEndTime_ > 0.0f) {
-		waitEndTime_ -= dt;
-		if (waitEndTime_ <= 0.0f) {
-			// Ready to start scrolling again or display next static table
-			currentPosition_ = 0.0f; // Start from the top
-			needsRedraw_ = true;
-			LOG_DEBUG("ReloadableHiscores", "Wait time ended.");
-		}
-		// While waiting, no other updates to scrolling or table logic
-	}
-	else if (waitStartTime_ > 0.0f) {
-		waitStartTime_ -= dt;
-		// Still in initial wait, no scrolling yet
-		needsRedraw_ = true; // Keep drawing current state during initial wait
-	}
-	else {
-		// --- Main Update Logic (Not in initial wait or end-of-scroll wait) ---
-
-		// --- 1. Check for conditions requiring texture/layout recalculation ---
-		bool shouldReloadBasedOnParams = false;
-		bool resetScrollForParamReload = false;
-
-		if (!cacheValid_) { // Cache is not valid (e.g., initial load, or explicitly invalidated)
-			shouldReloadBasedOnParams = true;
-			resetScrollForParamReload = true; // Full reload, reset scroll
-			LOG_DEBUG("ReloadableHiscores", "Cache invalid, scheduling reload.");
-		}
-
-		// Check for view changes
-		float currentWidthConstraint = baseViewInfo.Width > 0 ? baseViewInfo.Width : baseViewInfo.MaxWidth;
-		if (cachedViewWidth_ != currentWidthConstraint && currentWidthConstraint > 0) {
-			shouldReloadBasedOnParams = true;
-			// resetScrollForParamReload = false; // Viewport change shouldn't reset scroll if content is same
-			LOG_DEBUG("ReloadableHiscores", "View width changed, scheduling reload.");
-		}
-		if (cachedBaseFontSize_ != baseViewInfo.FontSize || cachedLetterSpacing_ != baseViewInfo.LetterSpacing) {
-			shouldReloadBasedOnParams = true;
-			// resetScrollForParamReload = false; // Font size change shouldn't reset scroll
-			LOG_DEBUG("ReloadableHiscores", "Base font size changed, scheduling reload.");
-		}
-		// Potentially add FontManager* check if baseViewInfo.font can change instance
-
-		// If an item is newly selected, it will trigger its own reload at the end of update().
-		// So, only proceed with param-based reload if no new item selection is pending.
-		if (shouldReloadBasedOnParams && !(newItemSelected || (newScrollItemSelected && getMenuScrollReload()))) {
-			// If currentTableIndex_ also changed (e.g. externally), ensure scroll resets
-			if (!highScoreTable_.tables.empty() &&
-				cachedTableIndex_ != currentTableIndex_ && cacheValid_) {
-				resetScrollForParamReload = true;
-			}
-			reloadTexture(resetScrollForParamReload);
-			// reloadTexture sets cacheValid_ = true if successful for a table
-		}
-
-		// --- 2. Scrolling and Table Switching Logic ---
-		if (!highScoreTable_.tables.empty()) {
-			// Ensure currentTableIndex_ is within bounds before use
-			if (currentTableIndex_ >= highScoreTable_.tables.size()) {
-				LOG_WARNING("ReloadableHiscores", "currentTableIndex_ was out of bounds, resetting to 0.");
-				currentTableIndex_ = 0;
-				// This change in currentTableIndex_ should have triggered a reload if cache was valid for old index.
-				// Or will trigger one in the next frame if `shouldReloadBasedOnParams` didn't catch it.
-				// For safety, if it was out of bounds and cache might be stale:
-				if (!shouldReloadBasedOnParams && !(newItemSelected || (newScrollItemSelected && getMenuScrollReload()))) {
-					reloadTexture(true); // Force reload for the new valid index
-				}
-			}
-
-			// Proceed only if cache is valid for the current table
-			// (reloadTexture above, or from a previous frame, should have made it valid)
-			if (cacheValid_ && cachedTableIndex_ == currentTableIndex_) {
-				const HighScoreTableView& table = highScoreTable_.tables[currentTableIndex_];
-
-				// Use authoritative geometric values from cache
-				float drawableHeight = lastComputedDrawableHeight_;
-				float rowPadding = lastComputedRowPadding_;
-				size_t rowsToRender = std::min(table.rows.size(), maxRows_);
-
-				// 1. Calculate the total number of rows with content
-				int totalRows = 0;
-				if (!table.id.empty()) totalRows++;      // Title row
-				totalRows++;                             // Column header row (assumed always present)
-				totalRows += static_cast<int>(rowsToRender);
-
-				// 2. Define the Trigger Height (The "Visible Footprint")
-				// We only count the gaps BETWEEN rows. This prevents 
-				// scrolling if the table fits perfectly to the last pixel of text.
-				float visibleFootprint = (totalRows > 0)
-					? (drawableHeight * totalRows) + (rowPadding * (totalRows - 1))
-					: 0.0f;
-
-				// 3. Define the Completion Target
-				// We keep the trailing padding here so the scroll finishes 
-				// cleanly by moving the entire block (including its bottom margin) out of view.
-				float scrollCompletionTarget = std::max(0.0f,
-					static_cast<float>(tableRowsTextureHeight_) -
-					std::max(0.0f, baseViewInfo.ScaledHeight() - headerTextureHeight_));
-
-				// Trigger scrolling ONLY if the ink/text footprint exceeds the view
-				bool needsScrolling = (visibleFootprint > baseViewInfo.Height);
-
-				if (needsScrolling) {
-					currentPosition_ += scrollingSpeed_ * dt;
-					needsRedraw_ = true;
-
-					if (currentPosition_ >= scrollCompletionTarget) {
-						if (highScoreTable_.tables.size() > 1) {
-							beginTableTransition_();
-							currentTableIndex_ = (currentTableIndex_ + 1) % highScoreTable_.tables.size();
-							waitEndTime_ = startTime_;
-							currentPosition_ = 0.0f;
-							tableDisplayTimer_ = 0.0f;
-							reloadTexture(true);
-							LOG_INFO("ReloadableHiscores", "Switched table (scrolling) to index: " + std::to_string(currentTableIndex_));
-						}
-						else {
-							currentPosition_ = 0.0f;
-							waitEndTime_ = startTime_;
-							needsRedraw_ = true;
-							LOG_INFO("ReloadableHiscores", "Scroll reset for single table.");
-						}
-					}
-				}
-				else { // Not scrolling (table fits or only one page)
-					// Ensure it's at the top if it's not supposed to scroll
-					if (currentPosition_ != 0.0f) {
-						currentPosition_ = 0.0f;
-						needsRedraw_ = true;
-					}
-
-					// Handle multi-table switching for static (non-scrolling) tables
-					if (highScoreTable_.tables.size() > 1) {
-						currentTableDisplayTime_ = displayTime_; // Static display time
-						tableDisplayTimer_ += dt;
-
-						// LOG_DEBUG("ReloadableHiscores", "Static Table Display Timer: " + std::to_string(tableDisplayTimer_) + " / " + std::to_string(currentTableDisplayTime_));
-
-						if (tableDisplayTimer_ >= currentTableDisplayTime_) {
-							beginTableTransition_();
-							currentTableIndex_ = (currentTableIndex_ + 1) % highScoreTable_.tables.size();
-							tableDisplayTimer_ = 0.0f;
-							waitEndTime_ = startTime_; // Optional: Add a pause before showing next static table
-							currentPosition_ = 0.0f;   // Ensure it's at top
-							reloadTexture(true);       // Reload for the new static table
-							LOG_INFO("ReloadableHiscores", "Switched to table index (static): " + std::to_string(currentTableIndex_));
-						}
-					}
-					else {
-						// Single static table, do nothing beyond ensuring it's drawn
-						needsRedraw_ = true;
-					}
-				}
-			}
-			else if (!highScoreTable_.tables.empty()) {
-				// highScoreTable exists, but cache is not valid for currentTableIndex_ OR cacheValid is false.
-				// This implies a reload is needed if not already handled by newItemSelected.
-				if (!(newItemSelected || (newScrollItemSelected && getMenuScrollReload()))) {
-					LOG_DEBUG("ReloadableHiscores", "Cache invalid or mismatched for current table index. Forcing reload.");
-					reloadTexture(true); // Force reload for the current table index
-				}
-			}
-		}
-		else { // No highScoreTable_ or it's empty
-			if (cacheValid_) { // If cache was previously valid, invalidate it now
-				LOG_DEBUG("ReloadableHiscores", "No high score table, invalidating cache.");
-				cacheValid_ = false;
-				// Clear textures if they exist, handled by reloadTexture when highScoreTable_ is null
-				if (headerTexture_ || tableRowsTexture_) {
-					reloadTexture(true); // This will clear textures because highScoreTable_ is null/empty
-				}
-				needsRedraw_ = true; // Redraw to clear any old table
-			}
-		}
-	} // End of main update logic (after waits)
-
-	// --- 3. Handle New Item Selection (takes precedence and re-initializes) ---
-	if (newItemSelected || (newScrollItemSelected && getMenuScrollReload())) {
-		cancelTableTransition_();
-		LOG_INFO("ReloadableHiscores", "New item selected. Resetting and reloading.");
-		currentTableIndex_ = 0;      // Always start with the first table for a new item
-		tableDisplayTimer_ = 0.0f;   // Reset display timer
-		// currentPosition_ and wait timers will be reset by reloadTexture(true)
-		reloadTexture(true);         // This reloads data, recalculates layout, resets scroll/wait
-
-		newItemSelected = false;
-		newScrollItemSelected = false;
-		// needsRedraw_ is set by reloadTexture
-	}
-
-	return Component::update(dt);
-#endif
 }
 
 void ReloadableHiscores::allocateGraphicsMemory() {
 	Component::allocateGraphicsMemory();
+	invalidateLayoutCache_();
 	rebuildPagePlan_();
 	buildCurrentPage_();
 }
-
 
 void ReloadableHiscores::freeGraphicsMemory() {
 	Component::freeGraphicsMemory();
 	lastSelectedItem_ = nullptr;
 	lastSelectedGame_.clear();
-	if (headerTexture_) { SDL_DestroyTexture(headerTexture_); headerTexture_ = nullptr; }
-	if (tableRowsTexture_) { SDL_DestroyTexture(tableRowsTexture_); tableRowsTexture_ = nullptr; }
+	currentLayoutCacheKey_.clear();
+	highScoreTablePtr_.reset();
 	if (previousTableTexture_) { SDL_DestroyTexture(previousTableTexture_); previousTableTexture_ = nullptr; }
 	if (compositeTexture_) { SDL_DestroyTexture(compositeTexture_); compositeTexture_ = nullptr; }
 	compositeTextureWidth_ = 0;
 	compositeTextureHeight_ = 0;
 	freePagePanels_();
+	invalidateLayoutCache_();
 	tableCrossfading_ = false;
 	wholePageTransition_ = false;
 	previousPanelStates_.clear();
@@ -395,283 +171,101 @@ void ReloadableHiscores::freeGraphicsMemory() {
 	wasComponentVisible_ = false;
 }
 
-
 void ReloadableHiscores::deInitializeFonts() {
-	fontInst_->deInitialize();
+	invalidateLayoutCache_();
+	if (fontInst_) fontInst_->deInitialize();
 }
-
 
 void ReloadableHiscores::initializeFonts() {
-	fontInst_->initialize();
+	invalidateLayoutCache_();
+	if (fontInst_) fontInst_->initialize();
 }
 
-
-void ReloadableHiscores::reloadTexture(bool resetScroll) {
-	if (resetScroll) {
-		currentPosition_ = 0.0f;
-		waitStartTime_ = startTime_;
-		waitEndTime_ = 0.0f;
-	}
-
-	Item* selectedItem = page.getSelectedItem(displayOffset_);
-	const std::string selectedGame = selectedItem ? selectedItem->name : std::string();
-	bool itemChanged = (selectedItem != lastSelectedItem_) || (selectedGame != lastSelectedGame_);
-
-	if (itemChanged) {
-		lastSelectedItem_ = selectedItem;
-		lastSelectedGame_ = selectedGame;
-		if (selectedItem) {
-			HighScoreSnapshot snapshot = LocalHiScores::getInstance().getTable(localScoreQuery(selectedItem));
-			highScoreTable_ = std::move(snapshot.view);
-			lastRenderedRevision_ = snapshot.revision;
-			if (!highScoreTable_.tables.empty()) currentTableIndex_ = 0;
-		}
-		else {
-			highScoreTable_.tables.clear();
-			lastRenderedRevision_ = 0;
-		}
-	}
-
-	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
-	if (!renderer || !font || font->getMaxHeight() <= 0) return;
-
-	// --- Path A: No Scores ---
-	if (highScoreTable_.tables.empty()) {
-		renderNoDataMessage(renderer, font); // Consolidate your message logic here
-		return;
-	}
-
-	// --- Path B: Normal Rendering ---
-	const HighScoreTableView& table = highScoreTable_.tables[currentTableIndex_];
-	if (itemChanged || cachedTableIndex_ != currentTableIndex_) {
-		updateVisibleColumns(table);
-	}
-
-	float effectiveViewWidth = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
-		? baseViewInfo.Width : baseViewInfo.MaxWidth;
-
-	std::vector<float> colWidths;
-	float totalTableWidth = 0, drawableHeight, rowPadding, paddingBetweenColumns;
-
-	float finalScale = computeTableScaleAndWidths(
-		font, table, drawableHeight, rowPadding, paddingBetweenColumns,
-		colWidths, totalTableWidth, effectiveViewWidth, baseViewInfo.ScaledHeight());
-
-	// Update authoritative cache
-	cachedColumnWidths_ = colWidths;
-	cachedTotalTableWidth_ = totalTableWidth;
-	lastScale_ = finalScale;
-	lastPaddingBetweenColumns_ = paddingBetweenColumns;
-	lastComputedDrawableHeight_ = drawableHeight;
-	lastComputedRowPadding_ = rowPadding;
-	cachedViewWidth_ = effectiveViewWidth;
-	cachedBaseFontSize_ = baseViewInfo.FontSize;
-	cachedLetterSpacing_ = baseViewInfo.LetterSpacing;
-	cachedTableIndex_ = currentTableIndex_;
-	cacheValid_ = true;
-
-	// --- Optimized Texture Allocation (The Allocation Guard) ---
-	int targetW = static_cast<int>(std::ceil(totalTableWidth));
-	int targetHeaderH = static_cast<int>(drawableHeight + rowPadding) * (table.id.empty() ? 1 : 2);
-
-	size_t rowsToRender = std::min(table.rows.size(), maxRows_);
-	int targetRowsH = static_cast<int>((drawableHeight + rowPadding) * rowsToRender);
-	if (targetRowsH <= 0) targetRowsH = 1;
-
-	// Only recreate textures if the size has changed. This prevents VRAM thrashing.
-	auto manageTexture = [&](SDL_Texture*& tex, int w, int h, int& currentH) {
-		int actualW, actualH;
-		bool sizeMismatch = true;
-		if (tex) {
-			actualW = tex->w; actualH = tex->h;
-			if (actualW == w && actualH == h) sizeMismatch = false;
-		}
-
-		if (sizeMismatch) {
-			if (tex) SDL_DestroyTexture(tex);
-			tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, w, h);
-			if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-		}
-		currentH = h;
-		};
-
-	// Use currentHeaderH_ and currentRowsH_ members to track heights across calls
-	manageTexture(headerTexture_, targetW, targetHeaderH, headerTextureHeight_);
-	manageTexture(tableRowsTexture_, targetW, targetRowsH, tableRowsTextureHeight_);
-
-	// --- Consolidated Render Pass ---
-	SDL_Texture* oldTarget = SDL_GetRenderTarget(renderer);
-
-	// Mipmapping Setup
-	const float targetPixelHeight = finalScale * font->getMaxHeight();
-	const FontManager::MipLevel* mip = font->getMipLevelForHeight(targetPixelHeight);
-	if (mip) {
-		const float mipRelativeScale = (mip->height > 0) ? (targetPixelHeight / mip->height) : 1.0f;
-		setAtlasTextColor(font, baseViewInfo.textColor);
-
-		// Draw Header
-		if (headerTexture_) {
-			SDL_SetRenderTarget(renderer, headerTexture_);
-			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-			SDL_RenderClear(renderer);
-
-			float y = 0.0f;
-			if (!table.id.empty()) {
-				float titleW = measureTextWidthExact(font, table.id, finalScale);
-				renderAtlasText(renderer, font, mip, table.id, (totalTableWidth - titleW) / 2.0f, y, mipRelativeScale);
-				y += drawableHeight + rowPadding;
-			}
-
-			float columnsWidth = std::accumulate(cachedColumnWidths_.begin(), cachedColumnWidths_.end(), 0.0f);
-			if (cachedColumnWidths_.size() > 1)
-				columnsWidth += paddingBetweenColumns * static_cast<float>(cachedColumnWidths_.size() - 1);
-			float x = std::max(0.0f, (totalTableWidth - columnsWidth) * 0.5f);
-			for (size_t i = 0; i < visibleColumnIndices_.size(); ++i) {
-				const std::string& hText = table.columns[visibleColumnIndices_[i]];
-				float hW = measureTextWidthExact(font, hText, finalScale);
-				renderAtlasText(renderer, font, mip, hText, x + (cachedColumnWidths_[i] - hW) / 2.0f, y, mipRelativeScale);
-				x += cachedColumnWidths_[i] + paddingBetweenColumns;
-			}
-		}
-
-		// Draw Rows
-		if (tableRowsTexture_) {
-			SDL_SetRenderTarget(renderer, tableRowsTexture_);
-			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-			SDL_RenderClear(renderer);
-
-			for (size_t r = 0; r < rowsToRender; ++r) {
-				float y = (drawableHeight + rowPadding) * r;
-				float columnsWidth = std::accumulate(cachedColumnWidths_.begin(), cachedColumnWidths_.end(), 0.0f);
-				if (cachedColumnWidths_.size() > 1)
-					columnsWidth += paddingBetweenColumns * static_cast<float>(cachedColumnWidths_.size() - 1);
-				float x = std::max(0.0f, (totalTableWidth - columnsWidth) * 0.5f);
-				for (size_t i = 0; i < visibleColumnIndices_.size(); ++i) {
-					size_t colIdx = visibleColumnIndices_[i];
-					if (colIdx < table.rows[r].size()) {
-						const std::string& cell = table.rows[r][colIdx];
-						float cW = measureTextWidthExact(font, cell, finalScale);
-						renderAtlasText(renderer, font, mip, cell, x + (cachedColumnWidths_[i] - cW) / 2.0f, y, mipRelativeScale);
-					}
-					x += cachedColumnWidths_[i] + paddingBetweenColumns;
-				}
-			}
-		}
-	}
-
-	SDL_SetRenderTarget(renderer, oldTarget);
-	needsRedraw_ = true;
+void ReloadableHiscores::freePagePanels_() {
+	compositeValid_ = false;
+	pageGeomCache_.reset();
+	++pageContentVersion_;
+	pagePanels_.clear();
 }
 
-void ReloadableHiscores::renderNoDataMessage(SDL_Renderer* renderer, FontManager* font) {
-	// 1. Cleanup: We definitely don't need the rows texture for a static message
-	if (tableRowsTexture_) {
-		SDL_DestroyTexture(tableRowsTexture_);
-		tableRowsTexture_ = nullptr;
-	}
-	tableRowsTextureHeight_ = 0;
+void ReloadableHiscores::invalidateLayoutCache_() {
+	layoutCacheIndex_.clear();
+	layoutCacheLru_.clear();
+	pageGeomCache_.reset();
+	noDataGeomCache_.valid = false;
+}
 
-	// 2. Determine component dimensions for centering
-	float viewW = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
-		? baseViewInfo.Width : baseViewInfo.MaxWidth;
-	float viewH = (baseViewInfo.Height > 0) ? baseViewInfo.Height : 1.0f;
-
-	// 3. Define the message
-	const std::vector<std::string> lines = {
-		"LOCAL SCORES NOT AVAILABLE",
-		"OR NOT YET SUPPORTED",
-		"FOR THIS GAME"
+uint64_t ReloadableHiscores::computePanelsAtlasGen_(FontManager* font) const {
+	if (!font || font->getMaxHeight() <= 0) return 0;
+	uint64_t hash = 14695981039346656037ULL;
+	auto mix = [&](uint64_t v) {
+		hash ^= v;
+		hash *= 1099511628211ULL;
 	};
-
-	// 4. Calculate metrics (Matching your table's look)
-	const float scale = baseViewInfo.FontSize / static_cast<float>(font->getMaxHeight());
-	const float drawableHeight = font->getMaxAscent() * scale;
-	const float rowPadding = std::max(1.0f, baseRowPadding_ * drawableHeight);
-
-	const float totalTextHeight = (drawableHeight * lines.size()) + (rowPadding * (lines.size() - 1));
-	float y = (viewH - totalTextHeight) * 0.5f;
-	if (y < 0.0f) y = 0.0f;
-
-	// 5. Allocation Guard: Reuse headerTexture_ if it's already the right size
-	int targetW = static_cast<int>(std::ceil(viewW));
-	int targetH = static_cast<int>(std::ceil(viewH));
-
-	int currentW, currentH;
-	bool needsNewTexture = true;
-	if (headerTexture_) {
-		currentW = headerTexture_->w; currentH = headerTexture_->h;
-		if (currentW == targetW && currentH == targetH) needsNewTexture = false;
+	for (const auto& panel : pagePanels_) {
+		const float pixelH = panel.scale * font->getMaxHeight();
+		const auto* mip = font->getMipLevelForHeight(pixelH);
+		if (!mip || mip->height <= 0) continue;
+		auto* engine = font->getTextEngineAtlas(mip);
+		if (!engine) continue;
+		mix(reinterpret_cast<uintptr_t>(engine));
+		mix(engine->atlasGeneration());
 	}
+	return hash;
+}
 
-	if (needsNewTexture) {
-		if (headerTexture_) SDL_DestroyTexture(headerTexture_);
-		headerTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, targetW, targetH);
-		if (headerTexture_) SDL_SetTextureBlendMode(headerTexture_, SDL_BLENDMODE_BLEND);
-	}
-
-	if (!headerTexture_) return;
-
-	// 6. Setup Mipmapping
-	const float targetPixelHeight = scale * font->getMaxHeight();
-	const FontManager::MipLevel* mip = font->getMipLevelForHeight(targetPixelHeight);
-
-	// 7. Render Pass
-	SDL_Texture* oldTarget = SDL_GetRenderTarget(renderer);
-	SDL_SetRenderTarget(renderer, headerTexture_);
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-	SDL_RenderClear(renderer);
-
-	if (mip && mip->font) {
-		const float mipRelativeScale = (mip->height > 0) ? (targetPixelHeight / mip->height) : 1.0f;
-		setAtlasTextColor(font, baseViewInfo.textColor);
-
-		for (const auto& line : lines) {
-			float textW = measureTextWidthExact(font, line, scale);
-			float x = (viewW - textW) * 0.5f;
-			if (x < 0.0f) x = 0.0f;
-
-			renderAtlasText(renderer, font, mip, line, x, y, mipRelativeScale);
-			y += drawableHeight + rowPadding;
-		}
-	}
-
-	// 8. Finalize State
-	SDL_SetRenderTarget(renderer, oldTarget);
-
-	headerTextureHeight_ = targetH;
-	cachedTotalTableWidth_ = viewW;
-	cacheValid_ = true;
-	needsRedraw_ = true;
-	showingNoData_ = true;
-	noDataElapsed_ = 0.0f;
+std::string ReloadableHiscores::buildLayoutCacheKey_(const std::string& gameKey, uint64_t revision,
+	FontManager* font, float viewW, float viewH, float fontSize, float letterSpacing) const {
+	std::ostringstream oss;
+	oss << gameKey << '|' << revision << '|' << reinterpret_cast<uintptr_t>(font)
+		<< '|' << (font ? font->getMaxHeight() : 0.0f)
+		<< '|' << static_cast<int>(std::lround(viewW * 2.0f))
+		<< '|' << static_cast<int>(std::lround(viewH * 2.0f))
+		<< '|' << static_cast<int>(std::lround(fontSize * 100.0f))
+		<< '|' << static_cast<int>(std::lround(letterSpacing * 100.0f));
+	return oss.str();
 }
 
 float ReloadableHiscores::measureNaturalWidth_(FontManager* font, const HighScoreTableView& table,
 	const std::vector<size_t>& columns, float scale) const {
 	const float pad = baseColumnPadding_ * font->getMaxHeight() * scale;
+	const size_t rowLimit = std::min(table.rows.size(), maxRows_);
 	float total = 0.0f;
 	for (size_t i = 0; i < columns.size(); ++i) {
 		const size_t c = columns[i];
 		float widest = c < table.columns.size() ? measureTextWidthExact(font, table.columns[c], scale) : 0.0f;
-		for (const auto& row : table.rows)
+		for (size_t r = 0; r < rowLimit; ++r) {
+			const auto& row = table.rows[r];
 			if (c < row.size()) widest = std::max(widest, measureTextWidthExact(font, row[c], scale));
+		}
 		total += widest + (i + 1 < columns.size() ? pad : 0.0f);
 	}
 	if (!table.id.empty()) total = std::max(total, measureTextWidthExact(font, table.id, scale));
 	return total;
 }
 
-void ReloadableHiscores::freePagePanels_() {
-	for (auto& panel : pagePanels_) {
-		if (panel.header) SDL_DestroyTexture(panel.header);
-		for (SDL_Texture* tile : panel.rowTiles) if (tile) SDL_DestroyTexture(tile);
+void ReloadableHiscores::prepareNoDataMetrics_(FontManager* font) {
+	const float viewW = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
+		? baseViewInfo.Width : baseViewInfo.MaxWidth;
+	const float viewH = (baseViewInfo.Height > 0) ? baseViewInfo.Height : 1.0f;
+	const float maxH = font->getMaxHeight();
+	noDataViewWidth_ = viewW;
+	noDataScale_ = (maxH > 0) ? (baseViewInfo.FontSize / static_cast<float>(maxH)) : 1.0f;
+	const float drawableHeight = font->getMaxAscent() * noDataScale_;
+	const float rowPadding = std::max(1.0f, baseRowPadding_ * drawableHeight);
+	noDataLineStep_ = drawableHeight + rowPadding;
+	const float totalTextHeight = (drawableHeight * kNoDataLines.size()) + (rowPadding * (kNoDataLines.size() - 1));
+	noDataStartY_ = std::max(0.0f, (viewH - totalTextHeight) * 0.5f);
+	for (size_t i = 0; i < kNoDataLines.size(); ++i) {
+		noDataLineWidths_[i] = measureTextWidthExact(font, kNoDataLines[i], noDataScale_);
 	}
-	pagePanels_.clear();
+	showingNoData_ = true;
+	noDataElapsed_ = 0.0f;
 }
 
 void ReloadableHiscores::rebuildPagePlan_() {
 	pagePlan_.clear();
+	tableMetrics_.clear();
 	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
 	const float fullW = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
 		? baseViewInfo.Width : baseViewInfo.MaxWidth;
@@ -679,25 +273,28 @@ void ReloadableHiscores::rebuildPagePlan_() {
 	cachedViewHeight_ = baseViewInfo.ScaledHeight();
 	cachedBaseFontSize_ = baseViewInfo.FontSize;
 	cachedLetterSpacing_ = baseViewInfo.LetterSpacing;
-	if (!font || font->getMaxHeight() <= 0 || highScoreTable_.tables.empty()) return;
+	const HighScoreView& view = currentView_();
+	if (!font || font->getMaxHeight() <= 0 || view.tables.empty()) return;
 
 	const float gap = fullW * 0.04f;
 	const float halfW = std::max(1.0f, (fullW - gap) * 0.5f);
 	const float baseScale = baseViewInfo.FontSize / font->getMaxHeight();
 	std::vector<LocalTableCandidate> candidates;
-	candidates.reserve(highScoreTable_.tables.size());
+	candidates.reserve(view.tables.size());
+	tableMetrics_.reserve(view.tables.size());
 
-	for (size_t ti = 0; ti < highScoreTable_.tables.size(); ++ti) {
-		const auto& table = highScoreTable_.tables[ti];
+	for (size_t ti = 0; ti < view.tables.size(); ++ti) {
+		const auto& table = view.tables[ti];
 		size_t maxCols = table.columns.size();
-		for (const auto& row : table.rows) maxCols = std::max(maxCols, row.size());
+		const size_t rowLimit = std::min(table.rows.size(), maxRows_);
+		for (size_t r = 0; r < rowLimit; ++r) maxCols = std::max(maxCols, table.rows[r].size());
 		std::vector<size_t> cols;
 		for (size_t c = 0; c < maxCols; ++c) {
 			const std::string name = c < table.columns.size() ? Utils::toLower(table.columns[c]) : std::string();
 			if (name.empty() || excludedColumnsSet_.find(name) == excludedColumnsSet_.end()) cols.push_back(c);
 		}
 		const float naturalW = measureNaturalWidth_(font, table, cols, baseScale);
-		const size_t totalRows = std::min(table.rows.size(), maxRows_);
+		const size_t totalRows = rowLimit;
 		const size_t visibleRows = std::min<size_t>(10, totalRows);
 		const float baseGlyphH = font->getMaxHeight() * baseScale;
 		const float basePadH = baseGlyphH * baseRowPadding_;
@@ -707,6 +304,7 @@ void ReloadableHiscores::rebuildPagePlan_() {
 			baseViewInfo.ScaledHeight() / std::max(1.0f, targetH)), 0.0f, 1.0f);
 		candidates.push_back({ ti, baseViewInfo.FontSize * ratio, visibleRows, totalRows,
 			!cols.empty() && (!table.rows.empty() || !table.columns.empty() || !table.id.empty()) });
+		tableMetrics_.push_back({std::move(cols), naturalW});
 	}
 	pagePlan_ = buildLocalScorePagePlan(candidates);
 	currentPageIndex_ = std::min(currentPageIndex_, pagePlan_.empty() ? size_t(0) : pagePlan_.size() - 1);
@@ -716,10 +314,36 @@ void ReloadableHiscores::buildCurrentPage_(bool resetPresentation) {
 	freePagePanels_();
 	showingNoData_ = false;
 	noDataElapsed_ = 0.0f;
+	const HighScoreView& view = currentView_();
 	if (pagePlan_.empty() || currentPageIndex_ >= pagePlan_.size()) return;
-	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
 	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
-	if (!renderer || !font) return;
+	if (!font || font->getMaxHeight() <= 0) return;
+
+	// Check layout cache for prebuilt CPU panels of this page
+	if (!currentLayoutCacheKey_.empty()) {
+		auto it = layoutCacheIndex_.find(currentLayoutCacheKey_);
+		if (it != layoutCacheIndex_.end() && currentPageIndex_ < it->second->pages.size() &&
+			!it->second->pages[currentPageIndex_].empty()) {
+			pagePanels_ = it->second->pages[currentPageIndex_];
+			layoutCacheLru_.splice(layoutCacheLru_.end(), layoutCacheLru_, it->second);
+			if (resetPresentation) {
+				currentPosition_ = 0.0f;
+				pageElapsed_ = 0.0f;
+				pageEndPause_ = 0.0f;
+				waitStartTime_ = startTime_;
+			} else {
+				float maximumScroll = 0.0f;
+				for (const auto& panel : pagePanels_) maximumScroll = std::max(maximumScroll, panel.maxScroll);
+				currentPosition_ = std::min(currentPosition_, maximumScroll);
+			}
+			if (currentPageIndex_ < it->second->pageGeoms.size() &&
+				it->second->pageGeoms[currentPageIndex_] &&
+				it->second->pageGeoms[currentPageIndex_]->valid) {
+				pageGeomCache_ = it->second->pageGeoms[currentPageIndex_];
+			}
+			return;
+		}
+	}
 
 	const auto& plan = pagePlan_[currentPageIndex_];
 	const bool paired = plan.tableIndices.size() == 2;
@@ -728,20 +352,13 @@ void ReloadableHiscores::buildCurrentPage_(bool resetPresentation) {
 	const float gap = paired ? fullW * 0.04f : 0.0f;
 	const float cellW = paired ? (fullW - gap) * 0.5f : fullW;
 	const float baseScale = baseViewInfo.FontSize / font->getMaxHeight();
-	const bool reserveTitle = std::any_of(plan.tableIndices.begin(), plan.tableIndices.end(), [&](size_t i) { return !highScoreTable_.tables[i].id.empty(); });
+	const bool reserveTitle = std::any_of(plan.tableIndices.begin(), plan.tableIndices.end(),
+		[&](size_t i) { return !view.tables[i].id.empty(); });
 
 	float sharedRatio = 1.0f;
-	std::vector<std::vector<size_t>> pageCols;
 	for (size_t ti : plan.tableIndices) {
-		const auto& table = highScoreTable_.tables[ti];
-		size_t maxCols = table.columns.size(); for (const auto& row : table.rows) maxCols = std::max(maxCols, row.size());
-		std::vector<size_t> cols;
-		for (size_t c = 0; c < maxCols; ++c) {
-			const std::string name = c < table.columns.size() ? Utils::toLower(table.columns[c]) : std::string();
-			if (name.empty() || excludedColumnsSet_.find(name) == excludedColumnsSet_.end()) cols.push_back(c);
-		}
-		pageCols.push_back(cols);
-		const float naturalW = measureNaturalWidth_(font, table, cols, baseScale);
+		const auto& table = view.tables[ti];
+		const float naturalW = tableMetrics_[ti].naturalWidth;
 		const size_t targetRows = std::min<size_t>(10, std::min(table.rows.size(), maxRows_));
 		const float baseGlyphH = font->getMaxHeight() * baseScale;
 		const float basePadH = baseGlyphH * baseRowPadding_;
@@ -753,79 +370,79 @@ void ReloadableHiscores::buildCurrentPage_(bool resetPresentation) {
 
 	for (size_t pi = 0; pi < plan.tableIndices.size(); ++pi) {
 		PagePanel panel;
-		panel.tableIndex = plan.tableIndices[pi]; panel.visibleColumns = pageCols[pi]; panel.width = cellW;
-		panel.x = pi == 0 ? 0.0f : cellW + gap; panel.scale = baseScale * sharedRatio;
+		panel.tableIndex = plan.tableIndices[pi];
+		panel.visibleColumns = tableMetrics_[panel.tableIndex].visibleColumns;
+		panel.width = cellW;
+		panel.x = pi == 0 ? 0.0f : cellW + gap;
+		panel.scale = baseScale * sharedRatio;
+		panel.reserveTitle = reserveTitle;
 		const float glyphH = font->getMaxHeight() * panel.scale;
 		panel.lineStep = glyphH * (1.0f + baseRowPadding_);
 		panel.headerHeight = panel.lineStep * (1 + (reserveTitle ? 1 : 0));
-		const auto& table = highScoreTable_.tables[panel.tableIndex];
+		const auto& table = view.tables[panel.tableIndex];
 		const size_t rowCount = std::min(table.rows.size(), maxRows_);
+		panel.rowCount = rowCount;
 		const float padH = glyphH * baseRowPadding_;
 		panel.rowsHeight = rowCount > 0
 			? rowCount * glyphH + (static_cast<float>(rowCount) - 0.5f) * padH
 			: 0.0f;
 		panel.maxScroll = std::max(0.0f, panel.rowsHeight - std::max(0.0f, fullH - panel.headerHeight));
-		const auto maxTextureSize = SDL_GetNumberProperty(SDL_GetRendererProperties(renderer),
-            SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
-		if (maxTextureSize > 0) {
-			panel.rowsPerTile = std::max(1, std::min(panel.rowsPerTile,
-				static_cast<int>(maxTextureSize) / std::max(1, (int)std::ceil(panel.lineStep))));
-		}
 
 		const float colPad = baseColumnPadding_ * font->getMaxHeight() * panel.scale;
-		float colsW = 0.0f;
-		for (size_t c : panel.visibleColumns) {
-			float w = c < table.columns.size() ? measureTextWidthExact(font, table.columns[c], panel.scale) : 0.0f;
-			for (const auto& row : table.rows) if (c < row.size()) w = std::max(w, measureTextWidthExact(font, row[c], panel.scale));
-			panel.columnWidths.push_back(w); colsW += w;
-		}
-		if (panel.columnWidths.size() > 1) colsW += colPad * (panel.columnWidths.size() - 1);
-		const float startX = std::max(0.0f, (cellW - colsW) * 0.5f);
+		panel.colPad = colPad;
+		const size_t nCols = panel.visibleColumns.size();
+		panel.columnWidths.assign(nCols, 0.0f);
+		panel.headerWidths.assign(nCols, 0.0f);
+		panel.cellWidths.assign(rowCount * nCols, 0.0f);
 
-		panel.header = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
-			std::max(1, (int)std::ceil(cellW)), std::max(1, (int)std::ceil(panel.headerHeight)));
-		if (panel.header) SDL_SetTextureBlendMode(panel.header, SDL_BLENDMODE_BLEND);
-		SDL_Texture* old = SDL_GetRenderTarget(renderer);
-		if (panel.header) {
-			SDL_SetRenderTarget(renderer, panel.header); SDL_SetRenderDrawColor(renderer, 0,0,0,0); SDL_RenderClear(renderer);
-			const float pixelH = panel.scale * font->getMaxHeight(); const auto* mip = font->getMipLevelForHeight(pixelH);
-			if (mip) {
-				const float k = mip->height > 0 ? pixelH / mip->height : 1.0f;
-				setAtlasTextColor(font, baseViewInfo.textColor);
-				if (!table.id.empty()) renderAtlasText(renderer, font, mip, table.id,
-					(cellW - measureTextWidthExact(font, table.id, panel.scale)) * 0.5f, 0, k);
-				float x = startX, y = reserveTitle ? panel.lineStep : 0.0f;
-				for (size_t ci=0; ci<panel.visibleColumns.size(); ++ci) { size_t c=panel.visibleColumns[ci]; std::string s=c<table.columns.size()?table.columns[c]:"";
-					renderAtlasText(renderer,font,mip,s,x+(panel.columnWidths[ci]-measureTextWidthExact(font,s,panel.scale))*0.5f,y,k); x+=panel.columnWidths[ci]+colPad; }
+		if (!table.id.empty()) {
+			panel.titleWidth = measureTextWidthExact(font, table.id, panel.scale);
+		}
+		for (size_t ci = 0; ci < nCols; ++ci) {
+			const size_t c = panel.visibleColumns[ci];
+			if (c < table.columns.size()) {
+				const float hw = measureTextWidthExact(font, table.columns[c], panel.scale);
+				panel.headerWidths[ci] = hw;
+				panel.columnWidths[ci] = std::max(panel.columnWidths[ci], hw);
 			}
 		}
-
-		for (size_t first=0; first<rowCount; first+=panel.rowsPerTile) {
-			const size_t count=std::min<size_t>(panel.rowsPerTile,rowCount-first);
-			SDL_Texture* tile=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA8888,SDL_TEXTUREACCESS_TARGET,std::max(1,(int)std::ceil(cellW)),std::max(1,(int)std::ceil(panel.lineStep*count)));
-			if (!tile) {
-				continue;
-			}
-			SDL_SetTextureBlendMode(tile, SDL_BLENDMODE_BLEND);
-			SDL_SetRenderTarget(renderer, tile);
-			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-			SDL_RenderClear(renderer);
-			const float pixelH=panel.scale*font->getMaxHeight(); const auto* mip=font->getMipLevelForHeight(pixelH); if(mip){const float k=mip->height>0?pixelH/mip->height:1.0f;
-				setAtlasTextColor(font, baseViewInfo.textColor);
-				for(size_t rr=0;rr<count;++rr){
-					float x=startX,y=panel.lineStep*rr;
-					SDL_Rect rowClip{0,(int)std::floor(y),std::max(1,(int)std::ceil(cellW)),
-						std::max(1,(int)std::ceil(panel.lineStep))};
-					SDL_SetRenderClipRect(renderer,&rowClip);
-					const auto& row=table.rows[first+rr];
-					for(size_t ci=0;ci<panel.visibleColumns.size();++ci){size_t c=panel.visibleColumns[ci];std::string s=c<row.size()?row[c]:"";renderAtlasText(renderer,font,mip,s,x+(panel.columnWidths[ci]-measureTextWidthExact(font,s,panel.scale))*0.5f,y,k);x+=panel.columnWidths[ci]+colPad;}
+		for (size_t r = 0; r < rowCount; ++r) {
+			const auto& row = table.rows[r];
+			for (size_t ci = 0; ci < nCols; ++ci) {
+				const size_t c = panel.visibleColumns[ci];
+				if (c < row.size() && !row[c].empty()) {
+					const float cw = measureTextWidthExact(font, row[c], panel.scale);
+					panel.cellWidths[r * nCols + ci] = cw;
+					panel.columnWidths[ci] = std::max(panel.columnWidths[ci], cw);
 				}
-				SDL_SetRenderClipRect(renderer,nullptr);
 			}
-			panel.rowTiles.push_back(tile);
 		}
-		SDL_SetRenderTarget(renderer, old); pagePanels_.push_back(std::move(panel));
+
+		float colsW = std::accumulate(panel.columnWidths.begin(), panel.columnWidths.end(), 0.0f);
+		if (nCols > 1) colsW += colPad * static_cast<float>(nCols - 1);
+		panel.startX = std::max(0.0f, (cellW - colsW) * 0.5f);
+
+		pagePanels_.push_back(std::move(panel));
 	}
+
+	if (!currentLayoutCacheKey_.empty()) {
+		auto it = layoutCacheIndex_.find(currentLayoutCacheKey_);
+		if (it != layoutCacheIndex_.end()) {
+			if (it->second->pages.size() < pagePlan_.size()) {
+				it->second->pages.resize(pagePlan_.size());
+			}
+			if (currentPageIndex_ < it->second->pages.size()) {
+				it->second->pages[currentPageIndex_] = pagePanels_;
+			}
+			if (it->second->pageGeoms.size() < pagePlan_.size()) {
+				it->second->pageGeoms.resize(pagePlan_.size());
+			}
+			if (currentPageIndex_ < it->second->pageGeoms.size()) {
+				it->second->pageGeoms[currentPageIndex_].reset();
+			}
+		}
+	}
+
 	if (resetPresentation) {
 		currentPosition_ = 0.0f;
 		pageElapsed_ = 0.0f;
@@ -851,95 +468,179 @@ void ReloadableHiscores::cancelTableTransition_() {
 	}
 }
 
-void ReloadableHiscores::renderCurrentTable_(SDL_Renderer* renderer, float originX, float originY, Uint8 alpha) const {
-	if (!renderer || !headerTexture_) return;
+void ReloadableHiscores::drawPanelsToTarget_(SDL_Renderer* renderer, FontManager* font,
+	float /*componentWidth*/, float componentHeight, Uint8 alpha,
+	bool filterTransitioning, bool includeTransitioning) const {
+	if (!renderer || !font || font->getMaxHeight() <= 0 || pagePanels_.empty()) return;
+	const HighScoreView& view = currentView_();
+	GeometryBatch outlineBatch;
+	GeometryBatch fillBatch;
+	const SDL_Color drawColor = applyAlphaScale(baseViewInfo.textColor, static_cast<float>(alpha) / 255.0f);
 
-	float effectiveViewWidth = baseViewInfo.MaxWidth;
-	if (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
-		effectiveViewWidth = baseViewInfo.Width;
+	for (const auto& panel : pagePanels_) {
+		if (panel.tableIndex >= view.tables.size()) continue;
+		if (filterTransitioning) {
+			const bool isTransitioning = transitioningTableIndices_.find(panel.tableIndex) != transitioningTableIndices_.end();
+			if (isTransitioning != includeTransitioning) continue;
+		}
+		const auto& table = view.tables[panel.tableIndex];
+		const float pixelH = panel.scale * font->getMaxHeight();
+		const auto* mip = font->getMipLevelForHeight(pixelH);
+		if (!mip || mip->height <= 0) continue;
+		auto* engine = font->getTextEngineAtlas(mip);
+		if (!engine) continue;
+		const float k = pixelH / mip->height;
+		const size_t nCols = panel.visibleColumns.size();
 
-	const float x = originX + (effectiveViewWidth - cachedTotalTableWidth_) * 0.5f;
-	SDL_SetTextureAlphaMod(headerTexture_, alpha);
-	SDL_FRect headerDst{ x, originY, cachedTotalTableWidth_, static_cast<float>(headerTextureHeight_) };
-	{ SDL_RenderTexture(renderer, headerTexture_, nullptr, &headerDst); }
+		// Title & column headers
+		if (!table.id.empty()) {
+			engine->append(outlineBatch, fillBatch, table.id,
+				panel.x + (panel.width - panel.titleWidth) * 0.5f, 0.0f,
+				k, drawColor, k < 1.f, baseViewInfo.LetterSpacing);
+		}
+		float hx = panel.x + panel.startX;
+		const float hy = std::round(panel.reserveTitle ? panel.lineStep : 0.0f);
+		for (size_t ci = 0; ci < nCols; ++ci) {
+			const size_t c = panel.visibleColumns[ci];
+			if (c < table.columns.size() && !table.columns[c].empty()) {
+				engine->append(outlineBatch, fillBatch, table.columns[c],
+					hx + (panel.columnWidths[ci] - panel.headerWidths[ci]) * 0.5f, hy,
+					k, drawColor, k < 1.f, baseViewInfo.LetterSpacing);
+			}
+			hx += panel.columnWidths[ci] + panel.colPad;
+		}
 
-	const float rowsAreaHeight = baseViewInfo.ScaledHeight() - headerTextureHeight_;
-	if (!tableRowsTexture_ || tableRowsTextureHeight_ <= 0 || rowsAreaHeight <= 0.0f) return;
+		// Flush headers before setting row clip
+		outlineBatch.flush();
+		fillBatch.flush();
 
-	SDL_SetTextureAlphaMod(tableRowsTexture_, alpha);
-	const float scrollY = currentPosition_;
-	const int visibleH = static_cast<int>(std::min(rowsAreaHeight,
-		std::max(0.0f, static_cast<float>(tableRowsTextureHeight_) - scrollY)));
-	if (visibleH <= 0) return;
+		const float viewport = std::max(0.0f, componentHeight - panel.headerHeight);
+		const float scroll = panel.maxScroll > 0.0f ? std::min(currentPosition_, panel.maxScroll) : 0.0f;
+		if (viewport <= 0.0f || panel.rowCount == 0 || panel.lineStep <= 0.0f) continue;
 
-	SDL_Rect src{ 0, static_cast<int>(scrollY), static_cast<int>(cachedTotalTableWidth_), visibleH };
-	SDL_FRect dst{ x, originY + headerTextureHeight_, cachedTotalTableWidth_, static_cast<float>(visibleH) };
-	{ SDL_FRect sourceF; SDL_RectToFRect(&src, &sourceF); SDL_RenderTexture(renderer, tableRowsTexture_, &sourceF, &dst); }
-}
+		const size_t firstRow = static_cast<size_t>(std::max(0.0f, std::floor(scroll / panel.lineStep)));
+		const size_t endRow = std::min(panel.rowCount,
+			static_cast<size_t>(std::ceil((scroll + viewport) / panel.lineStep)) + 1);
+		if (firstRow >= endRow) continue;
 
-void ReloadableHiscores::beginTableTransition_() {
-	if (highScoreTable_.tables.size() <= 1) return;
-	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-	if (!renderer || !headerTexture_) return;
-
-	cancelTableTransition_();
-	const int w = std::max(1, static_cast<int>(std::ceil(
-		(baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth) ? baseViewInfo.Width : baseViewInfo.MaxWidth)));
-	const int h = std::max(1, static_cast<int>(std::ceil(baseViewInfo.ScaledHeight())));
-	previousTableTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
-		SDL_TEXTUREACCESS_TARGET, w, h);
-	if (!previousTableTexture_) return;
-	SDL_SetTextureBlendMode(previousTableTexture_, SDL_BLENDMODE_BLEND);
-
-	SDL_Texture* oldTarget = SDL_GetRenderTarget(renderer);
-	SDL_SetRenderTarget(renderer, previousTableTexture_);
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-	SDL_RenderClear(renderer);
-	renderCurrentTable_(renderer, 0.0f, 0.0f, 255);
-	SDL_SetRenderTarget(renderer, oldTarget);
-
-	tableCrossfading_ = true;
-	tableCrossfadeTimer_ = 0.0f;
-}
-
-void ReloadableHiscores::renderPanel_(SDL_Renderer* renderer, const PagePanel& panel,
-	float originX, float originY, Uint8 alpha) const {
-	const float x = originX + panel.x;
-	if (panel.header) {
-		SDL_SetTextureAlphaMod(panel.header, alpha);
-		SDL_FRect destination{x, originY, panel.width, panel.headerHeight};
-		SDL_RenderTexture(renderer, panel.header, nullptr, &destination);
-	}
-	const float viewport = std::max(0.0f, baseViewInfo.ScaledHeight() - panel.headerHeight);
-	const float scroll = panel.maxScroll > 0.0f
-		? std::min(currentPosition_, panel.maxScroll)
-		: 0.0f;
-	for (size_t tileIndex = 0; tileIndex < panel.rowTiles.size(); ++tileIndex) {
-		SDL_Texture* tile = panel.rowTiles[tileIndex];
-		if (!tile) continue;
-		int tileWidth = 0;
-		int tileHeight = 0;
-		tileWidth = tile->w; tileHeight = tile->h;
-		const float top = panel.headerHeight + tileIndex * panel.rowsPerTile * panel.lineStep - scroll;
-		const float bottom = top + tileHeight;
-		const float clippedTop = std::max(panel.headerHeight, top);
-		const float clippedBottom = std::min(panel.headerHeight + viewport, bottom);
-		if (clippedBottom <= clippedTop) continue;
-		SDL_Rect source{
-			0,
-			static_cast<int>(std::floor(clippedTop - top)),
-			tileWidth,
-			std::min(tileHeight - static_cast<int>(std::floor(clippedTop - top)),
-				static_cast<int>(std::ceil(clippedBottom - clippedTop)))
+		SDL_Rect rowClip{
+			static_cast<int>(std::floor(panel.x)),
+			static_cast<int>(std::floor(panel.headerHeight)),
+			std::max(1, static_cast<int>(std::ceil(panel.width))),
+			std::max(1, static_cast<int>(std::ceil(viewport)))
 		};
-		SDL_FRect destination{x, originY + clippedTop, panel.width, static_cast<float>(source.h)};
-		SDL_SetTextureAlphaMod(tile, alpha);
-		{ SDL_FRect sourceF; SDL_RectToFRect(&source, &sourceF); SDL_RenderTexture(renderer, tile, &sourceF, &destination); }
+		SDL_SetRenderClipRect(renderer, &rowClip);
+		for (size_t r = firstRow; r < endRow; ++r) {
+			const auto& row = table.rows[r];
+			float x = panel.x + panel.startX;
+			const float y = std::round(panel.headerHeight + panel.lineStep * static_cast<float>(r) - scroll);
+			for (size_t ci = 0; ci < nCols; ++ci) {
+				const size_t c = panel.visibleColumns[ci];
+				if (c < row.size() && !row[c].empty()) {
+					const float cw = panel.cellWidths[r * nCols + ci];
+					engine->append(outlineBatch, fillBatch, row[c],
+						x + (panel.columnWidths[ci] - cw) * 0.5f, y,
+						k, drawColor, k < 1.f, baseViewInfo.LetterSpacing);
+				}
+				x += panel.columnWidths[ci] + panel.colPad;
+			}
+		}
+		outlineBatch.flush();
+		fillBatch.flush();
+		SDL_SetRenderClipRect(renderer, nullptr);
 	}
 }
 
-void ReloadableHiscores::renderPanels_(SDL_Renderer* renderer, float originX, float originY, Uint8 alpha) const {
-	for (const auto& panel : pagePanels_) renderPanel_(renderer, panel, originX, originY, alpha);
+bool ReloadableHiscores::appendPanelsBatched_(GeometryBatch& outlineBatch, GeometryBatch& fillBatch,
+	FontManager* font, float originX, float originY, float componentHeight,
+	const ViewInfo& view, int layoutW, int layoutH,
+	bool filterTransitioning, bool includeTransitioning) const {
+	if (!font || font->getMaxHeight() <= 0 || pagePanels_.empty()) return true;
+	const HighScoreView& hv = currentView_();
+
+	for (const auto& panel : pagePanels_) {
+		if (panel.tableIndex >= hv.tables.size()) continue;
+		if (filterTransitioning) {
+			const bool isTransitioning = transitioningTableIndices_.find(panel.tableIndex) != transitioningTableIndices_.end();
+			if (isTransitioning != includeTransitioning) continue;
+		}
+		const auto& table = hv.tables[panel.tableIndex];
+		const float pixelH = panel.scale * font->getMaxHeight();
+		const auto* mip = font->getMipLevelForHeight(pixelH);
+		if (!mip || mip->height <= 0) continue;
+		auto* engine = font->getTextEngineAtlas(mip);
+		if (!engine) continue;
+		const float k = pixelH / mip->height;
+		const size_t nCols = panel.visibleColumns.size();
+
+		const SDL_FRect headerClip{ originX + panel.x, originY, panel.width, std::max(1.0f, panel.headerHeight) };
+		if (!table.id.empty()) {
+			if (!engine->appendTransformed(outlineBatch, fillBatch, table.id,
+				originX + panel.x + (panel.width - panel.titleWidth) * 0.5f, originY,
+				k, view.textColor, view, layoutW, layoutH, &headerClip, k < 1.f)) {
+				return false;
+			}
+		}
+		float hx = originX + panel.x + panel.startX;
+		const float hy = originY + std::round(panel.reserveTitle ? panel.lineStep : 0.0f);
+		for (size_t ci = 0; ci < nCols; ++ci) {
+			const size_t c = panel.visibleColumns[ci];
+			if (c < table.columns.size() && !table.columns[c].empty()) {
+				if (!engine->appendTransformed(outlineBatch, fillBatch, table.columns[c],
+					hx + (panel.columnWidths[ci] - panel.headerWidths[ci]) * 0.5f, hy,
+					k, view.textColor, view, layoutW, layoutH, &headerClip, k < 1.f)) {
+					return false;
+				}
+			}
+			hx += panel.columnWidths[ci] + panel.colPad;
+		}
+
+		const float viewport = std::max(0.0f, componentHeight - panel.headerHeight);
+		const float scroll = panel.maxScroll > 0.0f ? std::min(currentPosition_, panel.maxScroll) : 0.0f;
+		if (viewport <= 0.0f || panel.rowCount == 0 || panel.lineStep <= 0.0f) continue;
+
+		const size_t firstRow = static_cast<size_t>(std::max(0.0f, std::floor(scroll / panel.lineStep)));
+		const size_t endRow = std::min(panel.rowCount,
+			static_cast<size_t>(std::ceil((scroll + viewport) / panel.lineStep)) + 1);
+		if (firstRow >= endRow) continue;
+
+		const SDL_FRect rowClip{ originX + panel.x, originY + panel.headerHeight, panel.width, viewport };
+		for (size_t r = firstRow; r < endRow; ++r) {
+			const auto& row = table.rows[r];
+			float x = originX + panel.x + panel.startX;
+			const float y = originY + panel.headerHeight + std::round(panel.lineStep * static_cast<float>(r) - scroll);
+			for (size_t ci = 0; ci < nCols; ++ci) {
+				const size_t c = panel.visibleColumns[ci];
+				if (c < row.size() && !row[c].empty()) {
+					const float cw = panel.cellWidths[r * nCols + ci];
+					if (!engine->appendTransformed(outlineBatch, fillBatch, row[c],
+						x + (panel.columnWidths[ci] - cw) * 0.5f, y,
+						k, view.textColor, view, layoutW, layoutH, &rowClip, k < 1.f)) {
+						return false;
+					}
+				}
+				x += panel.columnWidths[ci] + panel.colPad;
+			}
+		}
+	}
+	return true;
+}
+
+bool ReloadableHiscores::drawPanelsBatched_(SDL_Renderer* renderer, FontManager* font,
+	float originX, float originY, float componentHeight,
+	float alphaScale, const ViewInfo& view, int layoutW, int layoutH,
+	bool filterTransitioning, bool includeTransitioning) const {
+	if (!renderer || !font || font->getMaxHeight() <= 0 || pagePanels_.empty()) return true;
+	GeometryBatch outlineBatch;
+	GeometryBatch fillBatch;
+	(void)alphaScale;
+	if (!appendPanelsBatched_(outlineBatch, fillBatch, font, originX, originY, componentHeight,
+		view, layoutW, layoutH, filterTransitioning, includeTransitioning)) {
+		return false;
+	}
+	if (!outlineBatch.flush()) return false;
+	if (!fillBatch.flush()) return false;
+	return true;
 }
 
 void ReloadableHiscores::capturePageTransition_(
@@ -947,7 +648,8 @@ void ReloadableHiscores::capturePageTransition_(
 	const std::vector<size_t>& changedTables) {
 	if (pagePanels_.empty()) return;
 	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-	if (!renderer) return;
+	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+	if (!renderer || !font) return;
 	cancelTableTransition_();
 	previousPanelStates_.reserve(pagePanels_.size());
 	for (const auto& panel : pagePanels_) {
@@ -964,11 +666,11 @@ void ReloadableHiscores::capturePageTransition_(
 	}
 	transitioningTableIndices_.insert(changedTables.begin(), changedTables.end());
 	wholePageTransition_ = wholePage;
-	const int width = std::max(1, static_cast<int>(std::ceil(
-		(baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
-			? baseViewInfo.Width
-			: baseViewInfo.MaxWidth)));
-	const int height = std::max(1, static_cast<int>(std::ceil(baseViewInfo.ScaledHeight())));
+	const float componentWidth = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
+		? baseViewInfo.Width : baseViewInfo.MaxWidth;
+	const float componentHeight = baseViewInfo.ScaledHeight();
+	const int width = std::max(1, static_cast<int>(std::ceil(componentWidth)));
+	const int height = std::max(1, static_cast<int>(std::ceil(componentHeight)));
 	previousTableTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
 		SDL_TEXTUREACCESS_TARGET, width, height);
 	if (!previousTableTexture_) {
@@ -980,7 +682,7 @@ void ReloadableHiscores::capturePageTransition_(
 	SDL_SetRenderTarget(renderer, previousTableTexture_);
 	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
 	SDL_RenderClear(renderer);
-	renderPanels_(renderer, 0.0f, 0.0f, 255);
+	drawPanelsToTarget_(renderer, font, componentWidth, componentHeight, 255, false, false);
 	SDL_SetRenderTarget(renderer, oldTarget);
 	tableCrossfading_ = true;
 	tableCrossfadeTimer_ = 0.0f;
@@ -1018,31 +720,71 @@ bool ReloadableHiscores::panelGeometryStable_(const std::vector<size_t>& changed
 }
 
 bool ReloadableHiscores::updatePages_(float dt) {
+	const bool componentDone = Component::update(dt);
+	if (baseViewInfo.Alpha <= 0.0f) {
+		if (wasComponentVisible_ || !pagePanels_.empty() || highScoreTablePtr_ ||
+			showingNoData_ || lastSelectedItem_ != nullptr || !lastSelectedGame_.empty() ||
+			tableCrossfading_) {
+			freePagePanels_();
+			highScoreTablePtr_.reset();
+			pagePlan_.clear();
+			tableMetrics_.clear();
+			currentPageIndex_ = 0;
+			currentPosition_ = 0.0f;
+			waitStartTime_ = startTime_;
+			waitEndTime_ = 0.0f;
+			pageElapsed_ = 0.0f;
+			pageEndPause_ = 0.0f;
+			tableDisplayTimer_ = 0.0f;
+			showingNoData_ = false;
+			noDataElapsed_ = 0.0f;
+			lastSelectedItem_ = nullptr;
+			lastSelectedGame_.clear();
+			currentLayoutCacheKey_.clear();
+			lastRenderedRevision_ = 0;
+			cancelTableTransition_();
+			compositeValid_ = false;
+			needsRedraw_ = true;
+		}
+		wasComponentVisible_ = false;
+		return componentDone;
+	}
+
 	Item* selected = page.getSelectedItem(displayOffset_);
-	const std::string selectedGame = selected ? selected->name : std::string();
+	const std::string_view selectedGame = selected ? std::string_view(selected->name) : std::string_view{};
 	const bool selectionEvent = newItemSelected || (newScrollItemSelected && getMenuScrollReload());
 	const bool selectionChanged = selected != lastSelectedItem_ ||
 		selectedGame != lastSelectedGame_ || selectionEvent;
-	const uint64_t revision = selected
-		? LocalHiScores::getInstance().getRevision(localScoreQuery(selected))
-		: 0;
+
 	const float currentWidth = (baseViewInfo.Width > 0 && baseViewInfo.Width < baseViewInfo.MaxWidth)
-		? baseViewInfo.Width
-		: baseViewInfo.MaxWidth;
+		? baseViewInfo.Width : baseViewInfo.MaxWidth;
+	const float currentHeight = baseViewInfo.ScaledHeight();
 	const bool geometryChanged =
 		std::abs(currentWidth - cachedViewWidth_) > 0.5f ||
-		std::abs(baseViewInfo.ScaledHeight() - cachedViewHeight_) > 0.5f ||
+		std::abs(currentHeight - cachedViewHeight_) > 0.5f ||
 		std::abs(baseViewInfo.FontSize - cachedBaseFontSize_) > 0.01f ||
 		std::abs(baseViewInfo.LetterSpacing - cachedLetterSpacing_) > 0.01f;
 
-	const bool revisionChanged = revision != lastRenderedRevision_;
+	// Fast-path: zero mutex locks / definition lookups on unchanged frames
+	const uint64_t globalRev = LocalHiScores::getInstance().getGlobalRevision();
+	bool revisionChanged = false;
+	uint64_t revision = lastRenderedRevision_;
+	if (!selected) {
+		revision = 0;
+		revisionChanged = (revision != lastRenderedRevision_);
+	} else if (!selectionChanged && globalRev != lastSeenGlobalRevision_) {
+		revision = LocalHiScores::getInstance().getRevision(localScoreQuery(selected));
+		revisionChanged = (revision != lastRenderedRevision_);
+	}
+	lastSeenGlobalRevision_ = globalRev;
+
 	if (selectionChanged || revisionChanged || geometryChanged) {
 		const bool presentationOnlyRefresh = selected && revisionChanged &&
 			!selectionChanged && !geometryChanged;
-		const HighScoreView previousView = highScoreTable_;
+		std::shared_ptr<const HighScoreView> previousViewPtr;
 		const float previousPosition = currentPosition_;
 		std::vector<size_t> previousPageTables;
-		if (currentPageIndex_ < pagePlan_.size()) {
+		if (presentationOnlyRefresh && currentPageIndex_ < pagePlan_.size()) {
 			previousPageTables = pagePlan_[currentPageIndex_].tableIndices;
 		}
 		const size_t previousAnchor = previousPageTables.empty()
@@ -1055,18 +797,20 @@ bool ReloadableHiscores::updatePages_(float dt) {
 			currentPageIndex_ = 0;
 		}
 
-		HighScoreSnapshot snapshot;
-		HighScoreView nextView;
+		LocalHiScores::SharedHighScoreSnapshot snapshot;
 		if (selected) {
-			snapshot = LocalHiScores::getInstance().getTable(localScoreQuery(selected));
-			nextView = std::move(snapshot.view);
+			snapshot = LocalHiScores::getInstance().getSharedTable(localScoreQuery(selected));
 			lastRenderedRevision_ = snapshot.revision;
-		}
-		else {
+		} else {
 			lastRenderedRevision_ = 0;
 		}
 
-		const HighScoreViewChange change = compareHighScoreViews(previousView, nextView);
+		if (presentationOnlyRefresh) previousViewPtr = highScoreTablePtr_;
+		const HighScoreView& previousView = previousViewPtr ? *previousViewPtr : emptyHighScoreView();
+		const HighScoreView& nextView = snapshot.view ? *snapshot.view : emptyHighScoreView();
+
+		const HighScoreViewChange change = presentationOnlyRefresh
+			? compareHighScoreViews(previousView, nextView) : HighScoreViewChange{};
 		HighScoreViewChange transitionChange = change;
 		if (!change.structureChanged) {
 			transitionChange.changedTableIndices.erase(
@@ -1089,12 +833,56 @@ bool ReloadableHiscores::updatePages_(float dt) {
 			cancelTableTransition_();
 		}
 
-		highScoreTable_ = std::move(nextView);
-		rebuildPagePlan_();
+		highScoreTablePtr_ = std::move(snapshot.view);
+		FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+		currentLayoutCacheKey_ = selected
+			? buildLayoutCacheKey_(lastSelectedGame_, lastRenderedRevision_, font,
+				currentWidth, currentHeight, baseViewInfo.FontSize, baseViewInfo.LetterSpacing)
+			: std::string();
+
+		bool cacheHit = false;
+		if (!presentationOnlyRefresh && !currentLayoutCacheKey_.empty()) {
+			auto it = layoutCacheIndex_.find(currentLayoutCacheKey_);
+			if (it != layoutCacheIndex_.end()) {
+				pagePlan_ = it->second->pagePlan;
+				tableMetrics_ = it->second->tableMetrics;
+				cachedViewWidth_ = currentWidth;
+				cachedViewHeight_ = currentHeight;
+				cachedBaseFontSize_ = baseViewInfo.FontSize;
+				cachedLetterSpacing_ = baseViewInfo.LetterSpacing;
+				currentPageIndex_ = std::min(currentPageIndex_, pagePlan_.empty() ? size_t(0) : pagePlan_.size() - 1);
+				layoutCacheLru_.splice(layoutCacheLru_.end(), layoutCacheLru_, it->second);
+				cacheHit = true;
+			}
+		}
+
+		if (!cacheHit) {
+			rebuildPagePlan_();
+			if (!currentLayoutCacheKey_.empty() && font && font->getMaxHeight() > 0) {
+				if (layoutCacheLru_.size() >= kMaxLayoutCacheEntries) {
+					layoutCacheIndex_.erase(layoutCacheLru_.front().key);
+					layoutCacheLru_.pop_front();
+				}
+				LayoutCacheEntry entry;
+				entry.key = currentLayoutCacheKey_;
+				entry.pagePlan = pagePlan_;
+				entry.tableMetrics = tableMetrics_;
+				entry.pages.resize(pagePlan_.size());
+				auto it = layoutCacheIndex_.find(currentLayoutCacheKey_);
+				if (it != layoutCacheIndex_.end()) {
+					*it->second = std::move(entry);
+					layoutCacheLru_.splice(layoutCacheLru_.end(), layoutCacheLru_, it->second);
+				} else {
+					layoutCacheLru_.push_back(std::move(entry));
+					layoutCacheIndex_[currentLayoutCacheKey_] = std::prev(layoutCacheLru_.end());
+				}
+			}
+		}
+
 		std::optional<size_t> currentAnchor;
 		if (presentationOnlyRefresh && previousAnchor < previousView.tables.size()) {
 			currentAnchor = findCorrespondingHighScoreTable(
-				previousView.tables[previousAnchor], highScoreTable_, previousAnchor);
+				previousView.tables[previousAnchor], currentView_(), previousAnchor);
 		}
 		if (currentAnchor) {
 			for (size_t pageIndex = 0; pageIndex < pagePlan_.size(); ++pageIndex) {
@@ -1145,24 +933,12 @@ bool ReloadableHiscores::updatePages_(float dt) {
 		newScrollItemSelected = false;
 
 		if (pagePlan_.empty()) {
-			SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-			FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
-			if (renderer && font) {
-				renderNoDataMessage(renderer, font);
+			if (font && font->getMaxHeight() > 0) {
+				prepareNoDataMetrics_(font);
 			}
 		}
 	}
 
-	const bool componentDone = Component::update(dt);
-
-	// Data stays current while hidden, but presentation time only advances while visible.
-	const bool isVisible = baseViewInfo.Alpha > 0.0f;
-	if (!isVisible) {
-		wasComponentVisible_ = false;
-		return componentDone;
-	}
-
-	// Re-showing an unsupported notice gives it a fresh hold/fade cycle.
 	if (!wasComponentVisible_ && showingNoData_) {
 		noDataElapsed_ = 0.0f;
 	}
@@ -1176,7 +952,7 @@ bool ReloadableHiscores::updatePages_(float dt) {
 	}
 
 	if (pagePanels_.empty()) {
-		if (showingNoData_ && headerTexture_) {
+		if (showingNoData_) {
 			noDataElapsed_ += dt;
 		}
 		return componentDone;
@@ -1270,6 +1046,7 @@ bool ReloadableHiscores::ensureCompositeTexture_(
 	}
 
 	compositeTexture_ = replacement;
+	compositeValid_ = false;
 	compositeTextureWidth_ = width;
 	compositeTextureHeight_ = height;
 	return true;
@@ -1283,8 +1060,8 @@ void ReloadableHiscores::drawPages_() {
 	}
 
 	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-
-	if (!renderer) {
+	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+	if (!renderer || !font || font->getMaxHeight() <= 0) {
 		return;
 	}
 
@@ -1304,145 +1081,286 @@ void ReloadableHiscores::drawPages_() {
 		return;
 	}
 
-	const int compositeWidth =
-		std::max(1, static_cast<int>(std::ceil(componentWidth)));
-
-	const int compositeHeight =
-		std::max(1, static_cast<int>(std::ceil(componentHeight)));
-
-	if (!ensureCompositeTexture_(
-		renderer,
-		compositeWidth,
-		compositeHeight))
-	{
-		return;
-	}
-
 	float noDataOpacity = 1.0f;
-
 	if (pagePanels_.empty()) {
-		if (!headerTexture_) {
+		if (!showingNoData_) return;
+		if (noDataElapsed_ > kNoDataHoldSeconds) {
+			noDataOpacity = 1.0f - std::clamp(
+				(noDataElapsed_ - kNoDataHoldSeconds) / kNoDataFadeSeconds,
+				0.0f, 1.0f);
+		}
+		if (noDataOpacity <= 0.0f) return;
+	}
+
+	const int layoutW = page.getLayoutWidthByMonitor(baseViewInfo.Monitor);
+	const int layoutH = page.getLayoutHeightByMonitor(baseViewInfo.Monitor);
+	const bool canDrawDirect =
+		(std::abs(baseViewInfo.Angle) <= 0.001f) && !baseViewInfo.hasReflection;
+
+	// Fast direct-from-atlas batched path (zero FBO switches, zero per-game texture allocs)
+	if (canDrawDirect) {
+		const float originX = baseViewInfo.XRelativeToOrigin();
+		const float originY = baseViewInfo.YRelativeToOrigin();
+		const int monitor = baseViewInfo.Monitor;
+		const int rot = SDL::getRotation(monitor);
+		const bool mirror = SDL::isMirrorEnabled(monitor);
+		const uint32_t textColorRgba =
+			(static_cast<uint32_t>(baseViewInfo.textColor.r) << 24) |
+			(static_cast<uint32_t>(baseViewInfo.textColor.g) << 16) |
+			(static_cast<uint32_t>(baseViewInfo.textColor.b) << 8) |
+			static_cast<uint32_t>(baseViewInfo.textColor.a);
+		const uint64_t fontGen = font->getResourceGeneration();
+
+		if (pagePanels_.empty()) {
+			const float targetPixelHeight = noDataScale_ * font->getMaxHeight();
+			const auto* mip = font->getMipLevelForHeight(targetPixelHeight);
+			if (!mip || mip->height <= 0) return;
+			auto* engine = font->getTextEngineAtlas(mip);
+			if (!engine) return;
+			const float mipRelativeScale = targetPixelHeight / mip->height;
+			const uint64_t atlasGen = engine->atlasGeneration();
+
+			const bool noDataHit = noDataGeomCache_.valid &&
+				noDataGeomCache_.originX == originX &&
+				noDataGeomCache_.originY == originY &&
+				noDataGeomCache_.layoutW == layoutW &&
+				noDataGeomCache_.layoutH == layoutH &&
+				noDataGeomCache_.monitor == monitor &&
+				noDataGeomCache_.rot == rot &&
+				noDataGeomCache_.mirror == mirror &&
+				noDataGeomCache_.containerX == baseViewInfo.ContainerX &&
+				noDataGeomCache_.containerY == baseViewInfo.ContainerY &&
+				noDataGeomCache_.containerW == baseViewInfo.ContainerWidth &&
+				noDataGeomCache_.containerH == baseViewInfo.ContainerHeight &&
+				noDataGeomCache_.textColorRgba == textColorRgba &&
+				noDataGeomCache_.letterSpacing == baseViewInfo.LetterSpacing &&
+				noDataGeomCache_.font == font &&
+				noDataGeomCache_.fontGen == fontGen &&
+				noDataGeomCache_.atlasGen == atlasGen &&
+				noDataGeomCache_.extraScale == noDataScale_ &&
+				noDataGeomCache_.extraStartY == noDataStartY_ &&
+				noDataGeomCache_.extraViewW == noDataViewWidth_;
+
+			if (!noDataHit) {
+				ViewInfo textView = baseViewInfo;
+				textView.Alpha = 1.0f;
+				textView.ImageWidth = 0.0f;
+				textView.ImageHeight = 0.0f;
+
+				uint64_t builtGen = atlasGen;
+				for (int attempt = 0; attempt < 2; ++attempt) {
+					noDataGeomCache_.outline.clear();
+					noDataGeomCache_.fill.clear();
+					GeometryBatch outlineBatch(&noDataGeomCache_.outline);
+					GeometryBatch fillBatch(&noDataGeomCache_.fill);
+					float y = originY + noDataStartY_;
+					for (size_t i = 0; i < kNoDataLines.size(); ++i) {
+						const float x = originX + std::max(0.0f, (noDataViewWidth_ - noDataLineWidths_[i]) * 0.5f);
+						engine->appendTransformed(outlineBatch, fillBatch, kNoDataLines[i],
+							x, std::round(y), mipRelativeScale, baseViewInfo.textColor,
+							textView, layoutW, layoutH, nullptr, mipRelativeScale < 1.f);
+						y += noDataLineStep_;
+					}
+					outlineBatch.flush();
+					fillBatch.flush();
+					const uint64_t afterGen = engine->atlasGeneration();
+					if (afterGen == builtGen || attempt == 1) {
+						builtGen = afterGen;
+						break;
+					}
+					builtGen = afterGen;
+				}
+				noDataGeomCache_.originX = originX;
+				noDataGeomCache_.originY = originY;
+				noDataGeomCache_.layoutW = layoutW;
+				noDataGeomCache_.layoutH = layoutH;
+				noDataGeomCache_.monitor = monitor;
+				noDataGeomCache_.rot = rot;
+				noDataGeomCache_.mirror = mirror;
+				noDataGeomCache_.containerX = baseViewInfo.ContainerX;
+				noDataGeomCache_.containerY = baseViewInfo.ContainerY;
+				noDataGeomCache_.containerW = baseViewInfo.ContainerWidth;
+				noDataGeomCache_.containerH = baseViewInfo.ContainerHeight;
+				noDataGeomCache_.textColorRgba = textColorRgba;
+				noDataGeomCache_.letterSpacing = baseViewInfo.LetterSpacing;
+				noDataGeomCache_.font = font;
+				noDataGeomCache_.fontGen = fontGen;
+				noDataGeomCache_.atlasGen = builtGen;
+				noDataGeomCache_.extraScale = noDataScale_;
+				noDataGeomCache_.extraStartY = noDataStartY_;
+				noDataGeomCache_.extraViewW = noDataViewWidth_;
+				noDataGeomCache_.valid = true;
+			}
+			const float effectiveAlpha = baseViewInfo.Alpha * noDataOpacity;
+			noDataGeomCache_.outline.draw(effectiveAlpha);
+			noDataGeomCache_.fill.draw(effectiveAlpha);
 			return;
 		}
-
-		if (showingNoData_ &&
-			noDataElapsed_ > kNoDataHoldSeconds)
-		{
-			noDataOpacity =
-				1.0f -
-				std::clamp(
-					(noDataElapsed_ - kNoDataHoldSeconds) /
-						kNoDataFadeSeconds,
-					0.0f,
-					1.0f
-				);
-		}
-
-		if (noDataOpacity <= 0.0f) {
-			return;
-		}
-	}
-
-	SDL_Texture* previousTarget = SDL_GetRenderTarget(renderer);
-
-	if (!SDL_SetRenderTarget(renderer, compositeTexture_)) {
-		LOG_ERROR(
-			"ReloadableHiscores",
-			"Failed to select foreground composite target: " +
-			std::string(SDL_GetError())
-		);
-		return;
-	}
-
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-	SDL_RenderClear(renderer);
-
-	if (pagePanels_.empty()) {
-		renderCurrentTable_(
-			renderer,
-			0.0f,
-			0.0f,
-			static_cast<Uint8>(
-				std::lround(noDataOpacity * 255.0f)
-				)
-		);
-	}
-	else {
-		const float fade =
-			tableCrossfading_ &&
-			tableCrossfadeDuration_ > 0.0f
-			? std::clamp(
-				tableCrossfadeTimer_ /
-					tableCrossfadeDuration_,
-				0.0f,
-				1.0f
-			)
-			: 1.0f;
-
-		const Uint8 previousAlpha = static_cast<Uint8>(
-			std::lround((1.0f - fade) * 255.0f));
-		const Uint8 currentAlpha = static_cast<Uint8>(
-			std::lround(fade * 255.0f));
 
 		if (tableCrossfading_ && previousTableTexture_) {
-			SDL_SetTextureAlphaMod(
-				previousTableTexture_,
-				previousAlpha
-			);
+			const float fade = tableCrossfadeDuration_ > 0.0f
+				? std::clamp(tableCrossfadeTimer_ / tableCrossfadeDuration_, 0.0f, 1.0f)
+				: 1.0f;
+			const float prevAlpha = baseViewInfo.Alpha * (1.0f - fade);
+			const float currAlpha = baseViewInfo.Alpha * fade;
+
+			if (prevAlpha > 0.0f) {
+				const int compositeWidth = std::max(1, static_cast<int>(std::ceil(componentWidth)));
+				const int compositeHeight = std::max(1, static_cast<int>(std::ceil(componentHeight)));
+				ViewInfo prevView = baseViewInfo;
+				prevView.ImageWidth = static_cast<float>(compositeWidth);
+				prevView.ImageHeight = static_cast<float>(compositeHeight);
+
+				if (wholePageTransition_) {
+					SDL_FRect dst{ originX, originY, componentWidth, componentHeight };
+					SDL::renderCopyF(previousTableTexture_, prevAlpha, nullptr, &dst, prevView, layoutW, layoutH);
+				} else {
+					for (const auto& previousPanel : previousPanelStates_) {
+						if (transitioningTableIndices_.find(previousPanel.tableIndex) == transitioningTableIndices_.end()) {
+							continue;
+						}
+						const int srcX = std::max(0, static_cast<int>(std::floor(previousPanel.x)));
+						const int srcW = std::max(1, std::min(compositeWidth - srcX,
+							static_cast<int>(std::ceil(previousPanel.width))));
+						if (srcX >= compositeWidth || srcW <= 0) continue;
+						SDL_Rect src{ srcX, 0, srcW, compositeHeight };
+						SDL_FRect dst{ originX + previousPanel.x, originY, static_cast<float>(srcW), componentHeight };
+						SDL::renderCopyF(previousTableTexture_, prevAlpha, &src, &dst, prevView, layoutW, layoutH);
+					}
+				}
+			}
 
 			if (wholePageTransition_) {
-				const SDL_FRect previousDestination{
-					0.0f,
-					0.0f,
-					componentWidth,
-					componentHeight
-				};
-				{ SDL_RenderTexture(renderer, previousTableTexture_, nullptr, &previousDestination); }
+				if (currAlpha > 0.0f) {
+					ViewInfo currView = baseViewInfo;
+					currView.Alpha = currAlpha;
+					currView.ImageWidth = 0.0f;
+					currView.ImageHeight = 0.0f;
+					drawPanelsBatched_(renderer, font, originX, originY, componentHeight,
+						fade, currView, layoutW, layoutH, false, true);
+				}
+			} else {
+				ViewInfo staticView = baseViewInfo;
+				staticView.ImageWidth = 0.0f;
+				staticView.ImageHeight = 0.0f;
+				drawPanelsBatched_(renderer, font, originX, originY, componentHeight,
+					1.0f, staticView, layoutW, layoutH, true, false);
+				if (currAlpha > 0.0f) {
+					ViewInfo transView = baseViewInfo;
+					transView.Alpha = currAlpha;
+					transView.ImageWidth = 0.0f;
+					transView.ImageHeight = 0.0f;
+					drawPanelsBatched_(renderer, font, originX, originY, componentHeight,
+						fade, transView, layoutW, layoutH, true, true);
+				}
 			}
-			else {
-				for (const auto& previousPanel : previousPanelStates_) {
-					if (transitioningTableIndices_.find(previousPanel.tableIndex) ==
-						transitioningTableIndices_.end()) {
-						continue;
+			return;
+		}
+
+		const uint64_t atlasGen = computePanelsAtlasGen_(font);
+		const bool geomHit = pageGeomCache_ && pageGeomCache_->valid &&
+			pageGeomCache_->scrollPos == currentPosition_ &&
+			pageGeomCache_->originX == originX &&
+			pageGeomCache_->originY == originY &&
+			pageGeomCache_->componentHeight == componentHeight &&
+			pageGeomCache_->layoutW == layoutW &&
+			pageGeomCache_->layoutH == layoutH &&
+			pageGeomCache_->monitor == monitor &&
+			pageGeomCache_->rot == rot &&
+			pageGeomCache_->mirror == mirror &&
+			pageGeomCache_->containerX == baseViewInfo.ContainerX &&
+			pageGeomCache_->containerY == baseViewInfo.ContainerY &&
+			pageGeomCache_->containerW == baseViewInfo.ContainerWidth &&
+			pageGeomCache_->containerH == baseViewInfo.ContainerHeight &&
+			pageGeomCache_->textColorRgba == textColorRgba &&
+			pageGeomCache_->letterSpacing == baseViewInfo.LetterSpacing &&
+			pageGeomCache_->font == font &&
+			pageGeomCache_->fontGen == fontGen &&
+			pageGeomCache_->atlasGen == atlasGen;
+
+		if (!geomHit) {
+			ViewInfo directView = baseViewInfo;
+			directView.Alpha = 1.0f;
+			directView.ImageWidth = 0.0f;
+			directView.ImageHeight = 0.0f;
+
+			auto fresh = std::make_shared<CachedPageGeom>();
+			uint64_t builtAtlasGen = atlasGen;
+			for (int attempt = 0; attempt < 2; ++attempt) {
+				fresh->outline.clear();
+				fresh->fill.clear();
+				GeometryBatch outlineBatch(&fresh->outline);
+				GeometryBatch fillBatch(&fresh->fill);
+				if (!appendPanelsBatched_(outlineBatch, fillBatch, font,
+					originX, originY, componentHeight, directView, layoutW, layoutH,
+					false, true)) {
+					return;
+				}
+				outlineBatch.flush();
+				fillBatch.flush();
+				const uint64_t afterGen = computePanelsAtlasGen_(font);
+				if (afterGen == builtAtlasGen || attempt == 1) {
+					builtAtlasGen = afterGen;
+					break;
+				}
+				builtAtlasGen = afterGen;
+			}
+			fresh->contentVersion = pageContentVersion_;
+			fresh->scrollPos = currentPosition_;
+			fresh->originX = originX;
+			fresh->originY = originY;
+			fresh->componentHeight = componentHeight;
+			fresh->layoutW = layoutW;
+			fresh->layoutH = layoutH;
+			fresh->monitor = monitor;
+			fresh->rot = rot;
+			fresh->mirror = mirror;
+			fresh->containerX = baseViewInfo.ContainerX;
+			fresh->containerY = baseViewInfo.ContainerY;
+			fresh->containerW = baseViewInfo.ContainerWidth;
+			fresh->containerH = baseViewInfo.ContainerHeight;
+			fresh->textColorRgba = textColorRgba;
+			fresh->letterSpacing = baseViewInfo.LetterSpacing;
+			fresh->font = font;
+			fresh->fontGen = fontGen;
+			fresh->atlasGen = builtAtlasGen;
+			fresh->valid = true;
+			pageGeomCache_ = std::move(fresh);
+
+			if (currentPosition_ == 0.0f && !currentLayoutCacheKey_.empty()) {
+				auto it = layoutCacheIndex_.find(currentLayoutCacheKey_);
+				if (it != layoutCacheIndex_.end()) {
+					if (it->second->pageGeoms.size() < pagePlan_.size()) {
+						it->second->pageGeoms.resize(pagePlan_.size());
 					}
-					const int sourceX = std::max(0, static_cast<int>(std::floor(previousPanel.x)));
-					const int sourceWidth = std::max(1, std::min(
-						compositeWidth - sourceX,
-						static_cast<int>(std::ceil(previousPanel.width))));
-					if (sourceX >= compositeWidth || sourceWidth <= 0) continue;
-					const SDL_Rect source{sourceX, 0, sourceWidth, compositeHeight};
-					const SDL_FRect destination{
-						previousPanel.x,
-						0.0f,
-						static_cast<float>(sourceWidth),
-						componentHeight
-					};
-					{ SDL_FRect sourceF; SDL_RectToFRect(&source, &sourceF); SDL_RenderTexture(renderer, previousTableTexture_, &sourceF, &destination); }
+					if (currentPageIndex_ < it->second->pageGeoms.size()) {
+						it->second->pageGeoms[currentPageIndex_] = pageGeomCache_;
+					}
 				}
 			}
 		}
 
-		if (!tableCrossfading_ || wholePageTransition_) {
-			renderPanels_(renderer, 0.0f, 0.0f, currentAlpha);
-		}
-		else {
-			for (const auto& panel : pagePanels_) {
-				const Uint8 panelAlpha = transitioningTableIndices_.find(panel.tableIndex) !=
-					transitioningTableIndices_.end()
-					? currentAlpha
-					: 255;
-				renderPanel_(renderer, panel, 0.0f, 0.0f, panelAlpha);
-			}
-		}
+		pageGeomCache_->outline.draw(baseViewInfo.Alpha);
+		pageGeomCache_->fill.draw(baseViewInfo.Alpha);
+		return;
 	}
 
-	if (!SDL_SetRenderTarget(renderer, previousTarget)) {
-		LOG_ERROR(
-			"ReloadableHiscores",
-			"Failed to restore page render target: " +
-			std::string(SDL_GetError())
-		);
+	// Fallback offscreen target path when component uses rotation or reflection
+	const int compositeWidth = std::max(1, static_cast<int>(std::ceil(componentWidth)));
+	const int compositeHeight = std::max(1, static_cast<int>(std::ceil(componentHeight)));
+
+	if (!ensureCompositeTexture_(renderer, compositeWidth, compositeHeight)) {
 		return;
+	}
+
+	const Uint8 noDataAlpha = static_cast<Uint8>(std::lround(noDataOpacity * 255.0f));
+	if (!compositeValid_ || tableCrossfading_ || compositeScroll_ != currentPosition_ ||
+		compositeNoDataAlpha_ != noDataAlpha) {
+		compositeValid_ = false;
+		if (!composePage_(renderer, componentWidth, componentHeight, noDataAlpha)) return;
+		compositeScroll_ = currentPosition_;
+		compositeNoDataAlpha_ = noDataAlpha;
+		compositeValid_ = !tableCrossfading_;
 	}
 
 	SDL_FRect destination{
@@ -1453,10 +1371,8 @@ void ReloadableHiscores::drawPages_() {
 	};
 
 	ViewInfo foregroundView = baseViewInfo;
-	foregroundView.ImageWidth =
-		static_cast<float>(compositeWidth);
-	foregroundView.ImageHeight =
-		static_cast<float>(compositeHeight);
+	foregroundView.ImageWidth = static_cast<float>(compositeWidth);
+	foregroundView.ImageHeight = static_cast<float>(compositeHeight);
 
 	SDL::renderCopyF(
 		compositeTexture_,
@@ -1464,208 +1380,145 @@ void ReloadableHiscores::drawPages_() {
 		nullptr,
 		&destination,
 		foregroundView,
-		page.getLayoutWidthByMonitor(baseViewInfo.Monitor),
-		page.getLayoutHeightByMonitor(baseViewInfo.Monitor)
+		layoutW,
+		layoutH
 	);
+}
+
+bool ReloadableHiscores::composePage_(SDL_Renderer* renderer, float componentWidth,
+	float componentHeight, Uint8 noDataAlpha) {
+	FontManager* font = baseViewInfo.font ? baseViewInfo.font : fontInst_;
+	if (!font) return false;
+	SDL_Texture* previousTarget = SDL_GetRenderTarget(renderer);
+
+	if (!SDL_SetRenderTarget(renderer, compositeTexture_)) {
+		LOG_ERROR(
+			"ReloadableHiscores",
+			"Failed to select foreground composite target: " +
+			std::string(SDL_GetError())
+		);
+		return false;
+	}
+
+	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
+	SDL_RenderClear(renderer);
+
+	if (pagePanels_.empty()) {
+		const float targetPixelHeight = noDataScale_ * font->getMaxHeight();
+		const auto* mip = font->getMipLevelForHeight(targetPixelHeight);
+		if (mip && mip->height > 0) {
+			if (auto* engine = font->getTextEngineAtlas(mip)) {
+				const float k = targetPixelHeight / mip->height;
+				const SDL_Color c = applyAlphaScale(baseViewInfo.textColor, static_cast<float>(noDataAlpha) / 255.0f);
+				GeometryBatch outlineBatch, fillBatch;
+				float y = noDataStartY_;
+				for (size_t i = 0; i < kNoDataLines.size(); ++i) {
+					const float x = std::max(0.0f, (noDataViewWidth_ - noDataLineWidths_[i]) * 0.5f);
+					engine->append(outlineBatch, fillBatch, kNoDataLines[i], x, std::round(y),
+						k, c, k < 1.f, baseViewInfo.LetterSpacing);
+					y += noDataLineStep_;
+				}
+				outlineBatch.flush();
+				fillBatch.flush();
+			}
+		}
+	}
+	else {
+		const float fade =
+			tableCrossfading_ &&
+			tableCrossfadeDuration_ > 0.0f
+			? std::clamp(tableCrossfadeTimer_ / tableCrossfadeDuration_, 0.0f, 1.0f)
+			: 1.0f;
+
+		const Uint8 previousAlpha = static_cast<Uint8>(std::lround((1.0f - fade) * 255.0f));
+		const Uint8 currentAlpha = static_cast<Uint8>(std::lround(fade * 255.0f));
+
+		if (tableCrossfading_ && previousTableTexture_) {
+			SDL_SetTextureAlphaMod(previousTableTexture_, previousAlpha);
+
+			if (wholePageTransition_) {
+				const SDL_FRect previousDestination{ 0.0f, 0.0f, componentWidth, componentHeight };
+				SDL_RenderTexture(renderer, previousTableTexture_, nullptr, &previousDestination);
+			}
+			else {
+				for (const auto& previousPanel : previousPanelStates_) {
+					if (transitioningTableIndices_.find(previousPanel.tableIndex) == transitioningTableIndices_.end()) {
+						continue;
+					}
+					const int sourceX = std::max(0, static_cast<int>(std::floor(previousPanel.x)));
+					const int sourceWidth = std::max(1, std::min(
+						compositeTextureWidth_ - sourceX,
+						static_cast<int>(std::ceil(previousPanel.width))));
+					if (sourceX >= compositeTextureWidth_ || sourceWidth <= 0) continue;
+					const SDL_Rect source{sourceX, 0, sourceWidth, compositeTextureHeight_};
+					const SDL_FRect destination{
+						previousPanel.x, 0.0f, static_cast<float>(sourceWidth), componentHeight
+					};
+					SDL_FRect sourceF; SDL_RectToFRect(&source, &sourceF);
+					SDL_RenderTexture(renderer, previousTableTexture_, &sourceF, &destination);
+				}
+			}
+		}
+
+		if (!tableCrossfading_ || wholePageTransition_) {
+			drawPanelsToTarget_(renderer, font, componentWidth, componentHeight, currentAlpha, false, true);
+		}
+		else {
+			drawPanelsToTarget_(renderer, font, componentWidth, componentHeight, 255, true, false);
+			drawPanelsToTarget_(renderer, font, componentWidth, componentHeight, currentAlpha, true, true);
+		}
+	}
+
+	if (!SDL_SetRenderTarget(renderer, previousTarget)) {
+		LOG_ERROR(
+			"ReloadableHiscores",
+			"Failed to restore page render target: " +
+			std::string(SDL_GetError())
+		);
+		return false;
+	}
+
+	return true;
 }
 
 void ReloadableHiscores::draw() {
 	drawPages_();
 }
 
-// Returns final scale and updates column widths and total width
-float ReloadableHiscores::computeTableScaleAndWidths(
-	FontManager* font,
-	const HighScoreTableView& table,
-	float& outDrawableHeight,
-	float& outRowPadding,
-	float& outPaddingBetweenColumns,
-	std::vector<float>& outColumnWidths,
-	float& outTotalTableWidth,
-	float widthConstraint,
-	float heightConstraint) {
+bool ReloadableHiscores::appendRenderState(uint64_t& hash) const {
+	if (quantizeAlpha8(baseViewInfo.Alpha) == 0 && quantizeAlpha8(baseViewInfo.BackgroundAlpha) == 0) {
+		hashMixU64(hash, 0x4c4849535f484944ULL); // hidden ReloadableHiscores
+		hashMixU64(hash, static_cast<uint64_t>(baseViewInfo.Layer));
+		return true;
+	}
+	if (needsRedraw_ || tableCrossfading_) {
+		return false;
+	}
 
-	const float baseScale = baseViewInfo.FontSize / static_cast<float>(font->getMaxHeight());
-	const float baseDrawableHeight = font->getMaxAscent() * baseScale;
-	const float baseRowPadding = baseRowPadding_ * baseDrawableHeight;
-	const float baseColumnPadding = baseColumnPadding_ * baseDrawableHeight;
-
-	auto measureWidth = [&](float scale, float columnPadding, std::vector<float>* widths) {
-		float total = 0.0f;
-		if (widths) widths->clear();
-		for (size_t visibleIndex = 0; visibleIndex < visibleColumnIndices_.size(); ++visibleIndex) {
-			const size_t colIndex = visibleColumnIndices_[visibleIndex];
-			float widest = 0.0f;
-			if (colIndex < table.columns.size())
-				widest = measureTextWidthExact(font, table.columns[colIndex], scale);
-			for (const auto& row : table.rows) {
-				if (colIndex < row.size())
-					widest = std::max(widest, measureTextWidthExact(font, row[colIndex], scale));
-			}
-			if (widths) widths->push_back(widest);
-			total += widest;
-			if (visibleIndex + 1 < visibleColumnIndices_.size()) total += columnPadding;
+	uint8_t noDataAlpha8 = 255;
+	if (pagePanels_.empty()) {
+		if (!showingNoData_) {
+			noDataAlpha8 = 0;
 		}
-		if (!table.id.empty()) total = std::max(total, measureTextWidthExact(font, table.id, scale));
-		return total;
-	};
-
-	const float baseWidth = measureWidth(baseScale, baseColumnPadding, nullptr);
-	const size_t targetDataRows = std::min<size_t>(10, std::min(table.rows.size(), maxRows_));
-	const size_t targetLines = 1 + (table.id.empty() ? 0 : 1) + targetDataRows;
-	const float baseHeight = (baseDrawableHeight + baseRowPadding) * static_cast<float>(targetLines);
-
-	const float widthFit = baseWidth > 0.0f ? widthConstraint / baseWidth : 1.0f;
-	const float heightFit = baseHeight > 0.0f ? heightConstraint / baseHeight : 1.0f;
-	float ratio = std::clamp(std::min({ 1.0f, widthFit, heightFit }), 0.0f, 1.0f);
-	ratio = std::floor(ratio * 64.0f) / 64.0f;
-	if (ratio <= 0.0f) ratio = 1.0f / 64.0f;
-
-	const float scale = baseScale * ratio;
-	const float drawableHeight = font->getMaxAscent() * scale;
-	const float rowPadding = baseRowPadding_ * drawableHeight;
-	const float columnPadding = baseColumnPadding_ * drawableHeight;
-	outTotalTableWidth = measureWidth(scale, columnPadding, &outColumnWidths);
-	outDrawableHeight = drawableHeight;
-	outRowPadding = rowPadding;
-	outPaddingBetweenColumns = columnPadding;
-	return scale;
-}
-
-
-void ReloadableHiscores::updateVisibleColumns(const HighScoreTableView& table) {
-	visibleColumnIndices_.clear();
-
-	for (size_t colIndex = 0; colIndex < table.columns.size(); ++colIndex) {
-		const std::string& columnName = table.columns[colIndex];
-		std::string columnNameLower = Utils::toLower(columnName);
-
-		// Check if any excluded prefix is a prefix of the column name
-		bool isExcluded = std::any_of(
-			excludedColumnsSet_.begin(),
-			excludedColumnsSet_.end(),
-			[&](std::string_view prefix) {
-				return columnNameLower.compare(0, prefix.size(), prefix) == 0;
-			}
-		);
-
-		if (!isExcluded) {
-			visibleColumnIndices_.push_back(colIndex);
+		else if (noDataElapsed_ > kNoDataHoldSeconds) {
+			const float noDataOpacity = 1.0f - std::clamp(
+				(noDataElapsed_ - kNoDataHoldSeconds) / kNoDataFadeSeconds,
+				0.0f, 1.0f);
+			noDataAlpha8 = quantizeAlpha8(noDataOpacity);
 		}
 	}
-}
 
-void ReloadableHiscores::renderHeaderTexture(
-	FontManager* font, const HighScoreTableView& table, float scale, float drawableHeight, float rowPadding, float paddingBetweenColumns, float totalTableWidth) {
-	if (headerTexture_) SDL_DestroyTexture(headerTexture_);
-	headerTexture_ = nullptr;
-
-	int headerTexHeight = 0;
-	if (!table.id.empty()) headerTexHeight += static_cast<int>(drawableHeight + rowPadding);
-	headerTexHeight += static_cast<int>(drawableHeight + rowPadding);
-	if (headerTexHeight <= 0) headerTexHeight = 1; // Safety for 0-height texture
-	headerTextureHeight_ = headerTexHeight;
-
-	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-	headerTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
-		static_cast<int>(totalTableWidth), headerTextureHeight_);
-	SDL_SetTextureBlendMode(headerTexture_, SDL_BLENDMODE_BLEND);
-
-	SDL_Texture* oldTarget = SDL_GetRenderTarget(renderer);
-	SDL_SetRenderTarget(renderer, headerTexture_);
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-	SDL_RenderClear(renderer);
-
-	// Mipmapping Setup
-	const float targetPixelHeight = scale * font->getMaxHeight();
-	const FontManager::MipLevel* mip = font->getMipLevelForHeight(targetPixelHeight);
-	if (!mip) {
-		SDL_SetRenderTarget(renderer, oldTarget);
-		return;
-	}
-	const float mipRelativeScale = (mip->height > 0) ? (targetPixelHeight / mip->height) : 1.0f;
-	setAtlasTextColor(font, baseViewInfo.textColor);
-
-	float y = 0.0f; // This is the baseline y for the current row.
-
-	// Title
-	if (!table.id.empty()) {
-		float titleWidth = measureTextWidthExact(font, table.id, scale);
-		float titleX = (totalTableWidth - titleWidth) / 2.0f;
-		renderAtlasText(renderer, font, mip, table.id, titleX, y, mipRelativeScale);
-		y += drawableHeight + rowPadding;
-	}
-
-	// Headers
-	float x = 0.0f;
-	for (size_t i = 0; i < visibleColumnIndices_.size(); ++i) {
-		size_t colIndex = visibleColumnIndices_[i];
-		const std::string& header = table.columns[colIndex];
-		float headerWidth = measureTextWidthExact(font, header, scale);
-		float xAligned = x + (cachedColumnWidths_[i] - headerWidth) / 2.0f;
-		renderAtlasText(renderer, font, mip, header, xAligned, y, mipRelativeScale);
-		x += cachedColumnWidths_[i] + paddingBetweenColumns;
-	}
-
-#ifndef NDEBUG
-	SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255); // Red, opaque
-	SDL_Rect outlineRect = { 0, 0, static_cast<int>(totalTableWidth) - 1, headerTextureHeight_ - 1 };
-	{ SDL_FRect outlineF; SDL_RectToFRect(&outlineRect, &outlineF); SDL_RenderRect(renderer, &outlineF); }
-#endif
-	SDL_SetRenderTarget(renderer, oldTarget);
-}
-
-void ReloadableHiscores::renderTableRowsTexture(
-	FontManager* font, const HighScoreTableView& table, float scale, float drawableHeight, float rowPadding, float paddingBetweenColumns, float totalTableWidth) {
-	if (tableRowsTexture_) SDL_DestroyTexture(tableRowsTexture_);
-	tableRowsTexture_ = nullptr;
-
-	size_t numRows = table.rows.size();
-	size_t rowsToActuallyRender = std::min(numRows, maxRows_);
-
-	tableRowsTextureHeight_ = static_cast<int>((drawableHeight + rowPadding) * rowsToActuallyRender);
-	if (tableRowsTextureHeight_ <= 0) tableRowsTextureHeight_ = 1; // Avoid 0-height texture
-
-	SDL_Renderer* renderer = SDL::getRenderer(baseViewInfo.Monitor);
-	tableRowsTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
-		static_cast<int>(totalTableWidth), tableRowsTextureHeight_);
-	SDL_SetTextureBlendMode(tableRowsTexture_, SDL_BLENDMODE_BLEND);
-
-	SDL_Texture* oldTarget = SDL_GetRenderTarget(renderer);
-	SDL_SetRenderTarget(renderer, tableRowsTexture_);
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-	SDL_RenderClear(renderer);
-
-	// Mipmapping Setup
-	const float targetPixelHeight = scale * font->getMaxHeight();
-	const FontManager::MipLevel* mip = font->getMipLevelForHeight(targetPixelHeight);
-	if (!mip) {
-		SDL_SetRenderTarget(renderer, oldTarget);
-		return;
-	}
-	const float mipRelativeScale = (mip->height > 0) ? (targetPixelHeight / mip->height) : 1.0f;
-	setAtlasTextColor(font, baseViewInfo.textColor);
-
-	for (size_t rowIndex = 0; rowIndex < rowsToActuallyRender; ++rowIndex) {
-		float y = (drawableHeight + rowPadding) * rowIndex; // This is the baseline y for this row.
-		float x = 0.0f;
-		for (size_t i = 0; i < visibleColumnIndices_.size(); ++i) {
-			size_t colIndex = visibleColumnIndices_[i];
-			if (colIndex >= table.rows[rowIndex].size()) {
-				x += cachedColumnWidths_[i] + paddingBetweenColumns;
-				continue;
-			}
-			const std::string& cell = table.rows[rowIndex][colIndex];
-			float cellWidth = measureTextWidthExact(font, cell, scale);
-			float xAligned = x + (cachedColumnWidths_[i] - cellWidth) / 2.0f;
-			renderAtlasText(renderer, font, mip, cell, xAligned, y, mipRelativeScale);
-			x += cachedColumnWidths_[i] + paddingBetweenColumns;
-		}
-	}
-#ifndef NDEBUG
-	SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255); // Red, opaque
-	SDL_Rect outlineRect = { 0, 0, static_cast<int>(totalTableWidth) - 1, tableRowsTextureHeight_ - 1 };
-	{ SDL_FRect outlineF; SDL_RectToFRect(&outlineRect, &outlineF); SDL_RenderRect(renderer, &outlineF); }
-#endif
-	SDL_SetRenderTarget(renderer, oldTarget);
+	hashMixU64(hash, 4ULL);
+	hashCommonViewInfo(hash, baseViewInfo);
+	hashMixU64(hash, reinterpret_cast<uintptr_t>(highScoreTablePtr_.get()));
+	hashMixU64(hash, pageContentVersion_);
+	hashMixU64(hash, static_cast<uint64_t>(currentPageIndex_));
+	hashMixU64(hash, static_cast<uint64_t>(currentTableIndex_));
+	hashMixU64(hash, static_cast<uint64_t>(pagePanels_.size()));
+	hashMixU64(hash, showingNoData_ ? 1ULL : 0ULL);
+	hashMixU64(hash, static_cast<uint64_t>(noDataAlpha8));
+	hashMixU64(hash, static_cast<uint64_t>(std::lround(currentPosition_ * 4.0f)));
+	hashMixU64(hash, lastRenderedRevision_);
+	hashMixU64(hash, lastSeenGlobalRevision_);
+	return true;
 }

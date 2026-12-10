@@ -51,18 +51,22 @@ endif()
 
 ##############################################################
 # Versioning
-# Ensure versioning.h is generated before compiling
-add_custom_command(
-    OUTPUT "${CMAKE_BINARY_DIR}/autogen/versioning.h"
+# Refresh Git state and the build timestamp even when an existing header is present.
+find_package(Git QUIET)
+set(version_git_argument)
+if(GIT_FOUND)
+    # Visual Studio's build environment may have a different PATH from configure.
+    set(version_git_argument "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}")
+endif()
+add_custom_target(GenerateVersioningHeader ALL
     COMMAND ${CMAKE_COMMAND}
         "-DRETROFE_VERSION_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
         "-DRETROFE_VERSION_BINARY_DIR=${CMAKE_BINARY_DIR}"
+        ${version_git_argument}
         -P "${RETROFE_DIR}/CMake/Versioning.cmake"
-    DEPENDS "${RETROFE_DIR}/CMake/Versioning.cmake"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/autogen/versioning.h"
     COMMENT "Generating versioning.h"
 )
-# Create a custom target to generate versioning.h
-add_custom_target(GenerateVersioningHeader ALL DEPENDS "${CMAKE_BINARY_DIR}/autogen/versioning.h")
 include_directories("${CMAKE_BINARY_DIR}/autogen")
 
 ##############################################################
@@ -365,6 +369,7 @@ set(RETROFE_SOURCES
     "${RETROFE_DIR}/Source/Utility/PayloadSync.cpp"
 	"${RETROFE_DIR}/Source/Utility/ThreadPool.cpp"
 	"${RETROFE_DIR}/Source/Utility/Utils.cpp"
+    "${RETROFE_DIR}/Source/Utility/PerformanceMonitor.cpp"
     "${RETROFE_DIR}/Source/Utility/CrashHandler.cpp"
     "${RETROFE_DIR}/Source/Video/GlibLoop.cpp"
 	"${RETROFE_DIR}/Source/Video/GStreamerVideo.cpp"
@@ -476,6 +481,7 @@ endif()
 target_link_libraries(retrofe_core PUBLIC ${RETROFE_LIBRARIES}
     SDL3::SDL3 SDL3_image::SDL3_image SDL3_ttf::SDL3_ttf SDL3_mixer::SDL3_mixer openhi2txt::openhi2txt)
 add_executable(retrofe "${RETROFE_DIR}/Source/Main.cpp")
+add_dependencies(retrofe GenerateVersioningHeader)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT retrofe)
 target_link_libraries(retrofe PRIVATE retrofe_core)
 option(RETROFE_ENABLE_FFMPEG "Build the optional FFmpeg video backend" OFF)
@@ -507,6 +513,23 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageRuntime.cmake")
 retrofe_stage_runtime(retrofe)
 if(RETROFE_BUILD_TESTING)
+    if(UNIX AND NOT APPLE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME retrofe_openhi2txt_update_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_openhi2txt_update.py")
+    endif()
+    add_test(NAME retrofe_versioning_tests COMMAND ${CMAKE_COMMAND}
+        "-DVERSION_SCRIPT=${RETROFE_DIR}/CMake/Versioning.cmake"
+        "-DVERSION_TEST_DIR=${CMAKE_BINARY_DIR}/versioning-tests"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VersioningTests.cmake")
+    if(WIN32)
+        find_program(RETROFE_POWERSHELL NAMES pwsh powershell)
+        if(RETROFE_POWERSHELL)
+            add_test(NAME retrofe_openhi2txt_update_tests COMMAND "${RETROFE_POWERSHELL}"
+                -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/Tests/OpenHi2TxtUpdateTests.ps1"
+                -WorkDirectory "${CMAKE_BINARY_DIR}/openhi2txt-update-tests")
+        endif()
+    endif()
     if(WIN32 AND RETROFE_ENABLE_GSTREAMER_VULKAN)
         add_executable(retrofe_vulkan_context_smoke Tests/VulkanContextSmoke.cpp)
         target_include_directories(retrofe_vulkan_context_smoke PRIVATE
@@ -538,7 +561,21 @@ if(RETROFE_BUILD_TESTING)
         "-DSTARTUP_FIXTURE_DIR=${CMAKE_BINARY_DIR}/startup-smoke-$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/StartupSmoke.cmake")
 
+    add_executable(retrofe_per_monitor_scaling_tests Tests/PerMonitorScalingTests.cpp)
+    target_link_libraries(retrofe_per_monitor_scaling_tests PRIVATE retrofe_core)
+    add_test(NAME retrofe_per_monitor_scaling_tests COMMAND retrofe_per_monitor_scaling_tests --software)
+    set_tests_properties(retrofe_per_monitor_scaling_tests PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_AUDIO_DRIVER=dummy")
+    add_executable(retrofe_primary_asset_tests Tests/PrimaryAssetTests.cpp)
+    target_link_libraries(retrofe_primary_asset_tests PRIVATE retrofe_core)
+    add_test(NAME retrofe_primary_asset_tests COMMAND retrofe_primary_asset_tests)
+    add_executable(retrofe_dmabuf_attribute_tests Tests/DmaBufAttributeTests.cpp)
+    add_test(NAME retrofe_dmabuf_attribute_tests COMMAND retrofe_dmabuf_attribute_tests)
+
     add_executable(retrofe_page_traversal_benchmark Tests/PageTraversalBenchmark.cpp)
+
+    add_executable(retrofe_performance_monitor_smoke Tests/PerformanceMonitorSmoke.cpp)
+    target_link_libraries(retrofe_performance_monitor_smoke PRIVATE retrofe_core)
+    retrofe_stage_runtime(retrofe_performance_monitor_smoke)
 
     add_executable(retrofe_text_benchmark Tests/TextRenderBenchmark.cpp)
     target_link_libraries(retrofe_text_benchmark PRIVATE retrofe_core)
@@ -556,6 +593,20 @@ if(RETROFE_BUILD_TESTING)
             "GST_PLUGIN_PATH=$<TARGET_FILE_DIR:retrofe_sdl3_smoke_tests>/gst-plugins;GST_PLUGIN_SCANNER=$<TARGET_FILE_DIR:retrofe_sdl3_smoke_tests>/gst-plugin-scanner.exe;GST_PLUGIN_SYSTEM_PATH=$<TARGET_FILE_DIR:retrofe_sdl3_smoke_tests>/gst-plugins;GST_REGISTRY=${CMAKE_BINARY_DIR}/test-gst-pruned-registry.bin")
     endif()
     set_tests_properties(retrofe_sdl3_smoke_tests PROPERTIES RUN_SERIAL TRUE)
+    if(UNIX AND NOT APPLE)
+        # SDL_Quit clears hints; environment selection survives lifecycle tests.
+        set_property(TEST retrofe_sdl3_smoke_tests APPEND PROPERTY ENVIRONMENT
+            "SDL_VIDEO_DRIVER=dummy" "SDL_AUDIO_DRIVER=dummy")
+    endif()
+    add_executable(retrofe_content_spacing_runtime_tests Tests/ContentSpacingRuntimeTests.cpp)
+    target_link_libraries(retrofe_content_spacing_runtime_tests PRIVATE retrofe_core)
+    retrofe_stage_runtime(retrofe_content_spacing_runtime_tests)
+    set_target_properties(retrofe_content_spacing_runtime_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+    add_executable(retrofe_content_spacing_tests Tests/ContentSpacingTests.cpp)
+    add_test(NAME retrofe_content_spacing_tests COMMAND retrofe_content_spacing_tests)
+    set_target_properties(retrofe_content_spacing_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
     add_executable(retrofe_collection_regression_tests Tests/CollectionRegressionTests.cpp)
     target_link_libraries(retrofe_collection_regression_tests PRIVATE retrofe_core)
     retrofe_stage_runtime(retrofe_collection_regression_tests)
@@ -582,11 +633,19 @@ if(RETROFE_BUILD_TESTING)
         "${RETROFE_DIR}/Source/Tests/MameSoftwareResolverTests.cpp"
     )
     add_test(NAME retrofe_mame_software_resolver_tests COMMAND retrofe_mame_software_resolver_tests)
+    if(UNIX AND NOT APPLE)
+        add_executable(retrofe_mame_exit_handoff_tests Tests/MameExitHandoffTests.cpp)
+        target_link_libraries(retrofe_mame_exit_handoff_tests PRIVATE retrofe_core)
+        retrofe_stage_runtime(retrofe_mame_exit_handoff_tests)
+        add_test(NAME retrofe_mame_exit_handoff_tests COMMAND retrofe_mame_exit_handoff_tests)
+        set_tests_properties(retrofe_mame_exit_handoff_tests PROPERTIES TIMEOUT 30)
+    endif()
 endif()
 
 # Keep tests (including the subproject's tests) out of the deployable runtime.
-foreach(test_target IN ITEMS retrofe_sdl3_smoke_tests retrofe_high_score_change_tests
-        retrofe_global_score_cache_tests
+foreach(test_target IN ITEMS retrofe_per_monitor_scaling_tests retrofe_primary_asset_tests retrofe_dmabuf_attribute_tests retrofe_sdl3_smoke_tests retrofe_high_score_change_tests
+        retrofe_mame_exit_handoff_tests
+        retrofe_global_score_cache_tests retrofe_performance_monitor_smoke
         retrofe_collection_regression_tests
         retrofe_text_benchmark retrofe_page_traversal_benchmark
         retrofe_vulkan_context_smoke retrofe_vulkan_interop_smoke
@@ -646,14 +705,20 @@ else()
     else()
         message(WARNING "IPO / LTO is not supported by this compiler.")
     endif()
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
-        # -O3 is generally safe and preferable for media frontends over -O2
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -march=x86-64-v2 -msse4.2 -mavx -Wall -Wextra -Wno-deprecated-declarations -funroll-loops")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=x86-64-v2 -msse4.2 -mavx -Wall -Wextra -Wno-reorder -Wno-deprecated-declarations -funroll-loops")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
+        option(RETROFE_PORTABLE_X86 "Build for x86-64-v2 without requiring AVX" ON)
+        if(RETROFE_PORTABLE_X86)
+            set(retrofe_x86_flags "-march=x86-64-v2 -mtune=generic")
+        else()
+            set(retrofe_x86_flags "-march=x86-64-v2 -msse4.2 -mavx")
+        endif()
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 ${retrofe_x86_flags} -Wall -Wextra -Wno-deprecated-declarations -funroll-loops")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 ${retrofe_x86_flags} -Wall -Wextra -Wno-reorder -Wno-deprecated-declarations -funroll-loops")
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
         # Removed -ffast-math to protect Tween interpolation logic
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -mcpu=native -funroll-loops -fstrict-aliasing -Wall -Wextra -Wno-deprecated-declarations")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mcpu=native -funroll-loops -fstrict-aliasing -Wall -Wextra -Wno-reorder -Wno-deprecated-declarations")
+        set(RETROFE_ARM_CPU "native" CACHE STRING "ARM CPU target (set explicitly when cross-compiling)")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -mcpu=${RETROFE_ARM_CPU} -funroll-loops -fstrict-aliasing -Wall -Wextra -Wno-deprecated-declarations")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mcpu=${RETROFE_ARM_CPU} -funroll-loops -fstrict-aliasing -Wall -Wextra -Wno-reorder -Wno-deprecated-declarations")
     endif()
     
     message(STATUS "Using C Flags: ${CMAKE_C_FLAGS}")

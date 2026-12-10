@@ -31,7 +31,7 @@ From PowerShell in `Prototypes/SdlGpuModel`, use the installed Gorf GLB:
 
 ```powershell
 ./run.ps1 -ProgramArgs @(
-  '--model', 'C:\Users\ohmys\Downloads\gorf_-_midway_arcade_machine.glb',
+  '--model', 'C:\models\gorf.glb',
   '--single', '--window-width', '800', '--window-height', '900',
   '--camera-z', '-2.8', '--rotate-y', '-8.59',
   '--tonemap', 'filmic', '--exposure', '1',

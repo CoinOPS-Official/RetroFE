@@ -226,8 +226,7 @@ void Page::rememberSelectedItem() {
 
 	if (name == "lastplayed") {
 		// For the "last played" list, we only remember our position in "alpha" mode.
-		std::string lastPlayedSort = "time";
-		config_.getProperty(OPTION_LASTPLAYEDSORTTYPE, lastPlayedSort);
+		std::string lastPlayedSort = config_.getString(OPTION_LASTPLAYEDSORTTYPE, "time");
 
 		if (lastPlayedSort == "alpha") {
 			lastPlaylistOffsets_[name] = amenu->getScrollOffsetIndex();
@@ -498,6 +497,7 @@ void Page::playlistChange() {
 
 void Page::menuScroll() {
 	if (!selectedItem_) return;
+	resetScrollLayoutCycles();
 	for (auto& layer : LayerComponents_) {
 		for (Component* component : layer) {
 			// Check if it's already scrolling before triggering!
@@ -511,6 +511,7 @@ void Page::menuScroll() {
 void Page::playlistScroll() {
 	if (Item const* item = selectedItem_; !item)
 		return;
+	resetScrollLayoutCycles();
 
 	for (auto& layer : LayerComponents_) {
 		for (Component* component : layer) {
@@ -526,11 +527,13 @@ void Page::highlightEnter() {
 }
 
 void Page::highlightExit() {
+	resetScrollLayoutCycles();
 	triggerEventOnAllMenus("highlightExit");
 }
 
 void Page::playlistEnter() {
 	// entered in new playlist set selected item
+	resetScrollLayoutCycles();
 	setSelectedItem();
 	triggerEventOnAllMenus("playlistEnter");
 }
@@ -540,6 +543,7 @@ void Page::playlistExit() {
 }
 
 void Page::playlistNextEnter() {
+	resetScrollLayoutCycles();
 	fromPlaylistNav = true;
 	fromPreviousPlaylist = false;
 	triggerEventOnAllMenus("playlistNextEnter");
@@ -552,6 +556,7 @@ void Page::playlistNextExit() {
 }
 
 void Page::playlistPrevEnter() {
+	resetScrollLayoutCycles();
 	fromPlaylistNav = true;
 	fromPreviousPlaylist = true;
 	triggerEventOnAllMenus("playlistPrevEnter");
@@ -565,6 +570,7 @@ void Page::playlistPrevExit() {
 
 void Page::menuJumpEnter() {
 	// jumped into new item
+	resetScrollLayoutCycles();
 	setSelectedItem();
 	triggerEventOnAllMenus("menuJumpEnter");
 }
@@ -609,6 +615,96 @@ void Page::buildInfoExit() {
 
 void Page::jukeboxJump() {
 	triggerEventOnAllMenus("jukeboxJump");
+}
+
+bool Page::addLayoutCycle(const std::string& name, const std::vector<std::string>& states) {
+    LayoutCycleConfig config;
+    config.states = states;
+    return addLayoutCycle(name, config);
+}
+
+bool Page::addLayoutCycle(const std::string& name, const LayoutCycleConfig& config) {
+    if (config.states.size() < 2)
+        return false;
+    const auto [cycle, inserted] = layoutCycles_.try_emplace(name, LayoutCycle{config});
+    return inserted || cycle->second.config == config;
+}
+
+bool Page::advanceLayoutCycle(const std::string& name) {
+    const auto item = layoutCycles_.find(name);
+    if (item == layoutCycles_.end())
+        return false;
+    auto& cycle = item->second;
+    cycle.index = (cycle.index + 1) % cycle.config.states.size();
+    cycle.timer = 0.0f;
+    if (cycle.config.idleDelay > 0.0f) {
+        cycle.manualOverride = (cycle.index != 0) || cycle.config.resetOnScroll;
+        if (!cycle.manualOverride)
+            cycle.completedFirstCycle = true;
+    }
+    triggerEventOnAllMenus(layoutCycleEvent(name, cycle.config.states[cycle.index]));
+    return true;
+}
+
+void Page::updateLayoutCycles(float dt) {
+    if (dt <= 0.0f)
+        return;
+    const bool settled = cachedIsMenuIdle_ && scrolling_ == ScrollDirectionIdle && !scrollActive_;
+    for (auto& [name, cycle] : layoutCycles_) {
+        if (cycle.config.idleDelay <= 0.0f || cycle.manualOverride)
+            continue;
+        if (isLaunched_ && cycle.config.pauseDuringGame)
+            continue;
+        if (!isLaunched_ && !settled) {
+            cycle.timer = 0.0f;
+            continue;
+        }
+        cycle.timer += dt;
+        const float threshold = (cycle.index == 0)
+            ? (cycle.completedFirstCycle ? cycle.config.idleRest : cycle.config.idleDelay)
+            : cycle.config.idleHold;
+        if (threshold > 0.0f && cycle.timer >= threshold) {
+            cycle.timer = 0.0f;
+            cycle.index = (cycle.index + 1) % cycle.config.states.size();
+            if (cycle.index == 0)
+                cycle.completedFirstCycle = true;
+            triggerEventOnAllMenus(layoutCycleEvent(name, cycle.config.states[cycle.index]));
+        }
+    }
+}
+
+void Page::resetScrollLayoutCycles() {
+    for (auto& [name, cycle] : layoutCycles_) {
+        if (!cycle.config.resetOnScroll)
+            continue;
+        if (cycle.manualOverride && cycle.index != 0)
+            continue;
+        cycle.timer = 0.0f;
+        cycle.manualOverride = false;
+        cycle.completedFirstCycle = false;
+        if (cycle.index != 0) {
+            cycle.index = 0;
+            triggerEventOnAllMenus(layoutCycleEvent(name, cycle.config.states[0]));
+        }
+    }
+}
+
+void Page::resetGameEnterLayoutCycles() {
+    for (auto& [name, cycle] : layoutCycles_) {
+        if (!cycle.config.resetOnGameEnter)
+            continue;
+        cycle.timer = 0.0f;
+        cycle.manualOverride = false;
+        cycle.completedFirstCycle = false;
+        if (cycle.index != 0) {
+            cycle.index = 0;
+            triggerEventOnAllMenus(layoutCycleEvent(name, cycle.config.states[0]));
+        }
+    }
+}
+
+std::string Page::layoutCycleEvent(const std::string& name, const std::string& state) {
+    return "layoutCycle." + name + "." + state;
 }
 
 void Page::triggerEventOnAllMenus(const std::string& event) {
@@ -1024,6 +1120,7 @@ void Page::exitMenu() {
 
 
 void Page::enterGame() {
+	resetGameEnterLayoutCycles();
 	triggerEventOnAllMenus("gameEnter");
 }
 
@@ -1123,9 +1220,7 @@ void Page::selectPlaylist(const std::string& playlist) {
 	std::string previousPlaylist = getPlaylistName();
 
 	// Check if "remember menu" functionality is enabled.
-	bool rememberMenu = false;
-	config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
-	if (rememberMenu)
+	if (config_.getBool(OPTION_REMEMBERMENU, false))
 		rememberSelectedItem();
 
 	// Store the current playlist to restore if the target is not found or empty.
@@ -1161,15 +1256,13 @@ void Page::selectPlaylist(const std::string& playlist) {
 	}
 	else {
 		// Priority 2: If no position was remembered, check if we should apply a random start.
-		bool randomStart = false;
-		config_.getProperty(OPTION_RANDOMSTART, randomStart);
+		bool randomStart = config_.getBool(OPTION_RANDOMSTART, false);
 
 		bool applyRandomStart = randomStart;
 
 		// Apply exclusion rules.
 		if (playlist == "lastplayed") {
-			std::string lastPlayedSort = "time";
-			config_.getProperty(OPTION_LASTPLAYEDSORTTYPE, lastPlayedSort);
+			std::string lastPlayedSort = config_.getString(OPTION_LASTPLAYEDSORTTYPE, "time");
 			if (lastPlayedSort == "time") {
 				applyRandomStart = false;
 			}
@@ -1182,8 +1275,7 @@ void Page::selectPlaylist(const std::string& playlist) {
 			amenu->random();
 			initialOffset = amenu->getScrollOffsetIndex();
 
-			bool rememberMenu = false;
-			config_.getProperty(OPTION_REMEMBERMENU, rememberMenu);
+			bool rememberMenu = config_.getBool(OPTION_REMEMBERMENU, false);
 			if (rememberMenu && playlist != "themes") {
 				lastPlaylistOffsets_[playlist] = initialOffset;
 			}
@@ -1214,8 +1306,7 @@ void Page::reloadPlaylistFromDisk(const std::string& playlistName, CollectionInf
 
 	// Favorites might be global, handle specially
 	std::string playlistCollectionName = collection->name;
-	bool globalFavLast = false;
-	config_.getProperty(OPTION_GLOBALFAVLAST, globalFavLast);
+	bool globalFavLast = config_.getBool(OPTION_GLOBALFAVLAST, false);
 	if (globalFavLast && playlistName == "favorites") {
 		playlistCollectionName = "Favorites";
 	}
@@ -1443,6 +1534,8 @@ void Page::update(float dt) {
 				component->playlistName = lastPlaylistName_;
 			}
 
+			if (isGraphicsSuspended(component->baseViewInfo.Monitor)) { ++it; continue; }
+
 			const bool done = component->update(dt);
 
 			if (!component->isIdle()) {
@@ -1478,6 +1571,7 @@ void Page::update(float dt) {
 				menu->playlistName = lastPlaylistName_;
 			}
 
+			if (isGraphicsSuspended(menu->baseViewInfo.Monitor)) continue;
 			menu->update(dt);
 
 			if (!menu->isScrollingListIdle()) {
@@ -1496,6 +1590,8 @@ void Page::update(float dt) {
 	cachedIsIdle_ = menuIdle && graphicsIdle;
 	cachedIsAttractIdle_ =
 		menuAttractIdle && graphicsAttractIdle;
+
+	updateLayoutCycles(dt);
 
 	if (pendingScrollSelect_ && cachedIsMenuIdle_) {
 		pendingScrollSelect_ = false;
@@ -1573,7 +1669,7 @@ void Page::update(float dt) {
 void Page::updateReloadables(float dt) {
 	for (auto& layer : LayerComponents_) {
 		for (Component* component : layer) {
-			if (component) {
+			if (component && !isGraphicsSuspended(component->baseViewInfo.Monitor)) {
 				component->update(dt);
 			}
 		}
@@ -1618,6 +1714,7 @@ void Page::collectMenuLayerBuckets(int monitor) {
 }
 
 void Page::prepareVideoFrames(int monitor) {
+    if (isGraphicsSuspended(monitor)) return;
 	collectMenuLayerBuckets(monitor);
 	for (unsigned int i = 0; i < NUM_LAYERS; ++i) {
 		for (Component* c : LayerComponents_[i]) {
@@ -1630,23 +1727,99 @@ void Page::prepareVideoFrames(int monitor) {
 }
 
 void Page::draw(int monitor) {
+    if (isGraphicsSuspended(monitor)) return;
 	collectMenuLayerBuckets(monitor);
-	for (unsigned int i = 0; i < NUM_LAYERS; ++i) {
-		// Draw all components in this layer for the given monitor
-		for (Component* c : LayerComponents_[i]) {
-			if (c && c->baseViewInfo.Monitor == monitor) {
-				c->draw();
+
+	const int layoutW = getLayoutWidthByMonitor(monitor);
+	const int layoutH = getLayoutHeightByMonitor(monitor);
+	int occLayer = -1;
+	bool occIsMenu = false;
+	size_t occIdx = 0;
+	bool occIsSolidBlack = false;
+
+	if (!SDL::isMirrorEnabled(monitor)) {
+		for (int i = 0; i < static_cast<int>(NUM_LAYERS); ++i) {
+			const auto& layerVec = LayerComponents_[i];
+			for (size_t idx = 0; idx < layerVec.size(); ++idx) {
+				Component* c = layerVec[idx];
+				if (c && c->baseViewInfo.Monitor == monitor && c->isOpaqueFullLayoutCover(layoutW, layoutH)) {
+					occLayer = i;
+					occIsMenu = false;
+					occIdx = idx;
+					occIsSolidBlack = c->isSolidBlackFullLayoutCover(layoutW, layoutH);
+				}
+			}
+			const auto& menuVec = menuLayerBuckets_[i];
+			for (size_t idx = 0; idx < menuVec.size(); ++idx) {
+				Component* c = menuVec[idx];
+				if (c && c->isOpaqueFullLayoutCover(layoutW, layoutH)) {
+					occLayer = i;
+					occIsMenu = true;
+					occIdx = idx;
+					occIsSolidBlack = c->isSolidBlackFullLayoutCover(layoutW, layoutH);
+				}
 			}
 		}
-		// Draw all menu components belonging to this layer and monitor
-		for (Component* c : menuLayerBuckets_[i]) c->draw();
 	}
+
+	const int startLayer = occLayer >= 0 ? occLayer : 0;
+	for (int i = startLayer; i < static_cast<int>(NUM_LAYERS); ++i) {
+		const auto& layerVec = LayerComponents_[i];
+		if (!(occLayer == i && occIsMenu)) {
+			size_t startIdx = 0;
+			if (occLayer == i && !occIsMenu) {
+				startIdx = occIdx + (occIsSolidBlack ? 1 : 0);
+			}
+			for (size_t idx = startIdx; idx < layerVec.size(); ++idx) {
+				Component* c = layerVec[idx];
+				if (c && c->baseViewInfo.Monitor == monitor) {
+					c->draw();
+				}
+			}
+		}
+		const auto& menuVec = menuLayerBuckets_[i];
+		size_t menuStartIdx = 0;
+		if (occLayer == i && occIsMenu) {
+			menuStartIdx = occIdx + (occIsSolidBlack ? 1 : 0);
+		}
+		for (size_t idx = menuStartIdx; idx < menuVec.size(); ++idx) {
+			Component* c = menuVec[idx];
+			if (c) c->draw();
+		}
+	}
+}
+
+bool Page::computeMonitorRenderHash(int monitor, uint64_t& outHash) {
+	if (isGraphicsSuspended(monitor)) return false;
+	collectMenuLayerBuckets(monitor);
+	uint64_t h = 14695981039346656037ULL;
+	Component::hashMixU64(h, reinterpret_cast<uintptr_t>(this));
+	Component::hashMixU64(h, static_cast<uint64_t>(monitor));
+	Component::hashMixU64(h, static_cast<uint64_t>(getLayoutWidthByMonitor(monitor)));
+	Component::hashMixU64(h, static_cast<uint64_t>(getLayoutHeightByMonitor(monitor)));
+	for (unsigned int i = 0; i < NUM_LAYERS; ++i) {
+		for (Component* c : LayerComponents_[i]) {
+			if (c && c->baseViewInfo.Monitor == monitor) {
+				Component::hashMixU64(h, reinterpret_cast<uintptr_t>(c));
+				Component::hashMixU64(h, static_cast<uint64_t>(i));
+				if (!c->appendRenderState(h)) return false;
+			}
+		}
+		for (Component* c : menuLayerBuckets_[i]) {
+			if (!c) continue;
+			Component::hashMixU64(h, reinterpret_cast<uintptr_t>(c));
+			Component::hashMixU64(h, static_cast<uint64_t>(i));
+			if (!c->appendRenderState(h)) return false;
+		}
+	}
+	outHash = h;
+	return true;
 }
 
 void Page::pumpGraphicsPreparation() {
 	for (const auto& layerComponents : LayerComponents_) {
 		for (Component* component : layerComponents) {
-			if (component) {
+			if (component && !isGraphicsSuspended(component->baseViewInfo.Monitor)) {
 				component->pumpGraphicsPreparation();
 			}
 		}
@@ -1656,7 +1829,7 @@ void Page::pumpGraphicsPreparation() {
 	for (auto const& menuList : menus_) {
 		if (currentDepth < static_cast<int>(menuDepth_)) {
 			for (auto& menu : menuList) {
-				if (menu) {
+				if (menu && !isGraphicsSuspended(menu->baseViewInfo.Monitor)) {
 					menu->pumpGraphicsPreparation();
 				}
 			}
@@ -1668,7 +1841,7 @@ void Page::pumpGraphicsPreparation() {
 bool Page::isGraphicsReadyForFirstRender() const {
 	for (const auto& layerComponents : LayerComponents_) {
 		for (Component* component : layerComponents) {
-			if (component && !component->isGraphicsReadyForFirstRender()) {
+			if (component && !isGraphicsSuspended(component->baseViewInfo.Monitor) && !component->isGraphicsReadyForFirstRender()) {
 				return false;
 			}
 		}
@@ -1678,7 +1851,7 @@ bool Page::isGraphicsReadyForFirstRender() const {
 	for (auto const& menuList : menus_) {
 		if (currentDepth < static_cast<int>(menuDepth_)) {
 			for (auto& menu : menuList) {
-				if (menu && !menu->isGraphicsReadyForFirstRender()) {
+				if (menu && !isGraphicsSuspended(menu->baseViewInfo.Monitor) && !menu->isGraphicsReadyForFirstRender()) {
 					return false;
 				}
 			}
@@ -1789,7 +1962,7 @@ void Page::removePlaylist() {
 	setSelectedItem();
 
 	// --- Save & standard UI update ---
-	collection->saveFavorites();
+	collection->saveFavorites(itemToRemove);
 	onNewItemSelected();
 	// Caller (input handler) then calls Page::reallocateMenuSpritePoints().
 }
@@ -1856,6 +2029,40 @@ CollectionInfo* Page::getCollection() {
 	return collections_.back().collection;
 }
 
+
+
+bool Page::isGraphicsSuspended(int monitor) const {
+    return std::find(suspendedGraphicsMonitors_.begin(), suspendedGraphicsMonitors_.end(), monitor)
+        != suspendedGraphicsMonitors_.end();
+}
+
+bool Page::suspendGraphicsForMonitor(int monitor) {
+    if (monitor < 0 || isGraphicsSuspended(monitor)) return false;
+    suspendedGraphicsMonitors_.push_back(monitor);
+    for (auto& menus : menus_)
+        for (auto* menu : menus)
+            if (menu && menu->baseViewInfo.Monitor == monitor) menu->freeGraphicsMemory();
+    for (auto& layer : LayerComponents_)
+        for (auto* component : layer)
+            if (component && component->baseViewInfo.Monitor == monitor) component->freeGraphicsMemory();
+    return true;
+}
+
+void Page::resumeGraphicsForMonitor(int monitor, bool allocate) {
+    auto found = std::find(suspendedGraphicsMonitors_.begin(), suspendedGraphicsMonitors_.end(), monitor);
+    if (found == suspendedGraphicsMonitors_.end()) return;
+    suspendedGraphicsMonitors_.erase(found);
+    if (!allocate) return; // Dormant pages allocate through the normal page-entry path.
+    for (auto& layer : LayerComponents_)
+        for (auto* component : layer)
+            if (component && component->baseViewInfo.Monitor == monitor) component->allocateGraphicsMemory();
+    unsigned int depth = 0;
+    for (auto& menus : menus_) {
+        if (depth++ >= menuDepth_) break;
+        for (auto* menu : menus)
+            if (menu && menu->baseViewInfo.Monitor == monitor) menu->allocateGraphicsMemory();
+    }
+}
 
 void Page::freeGraphicsMemory() {
 	for (auto const& menuVector : menus_) {
@@ -2105,6 +2312,7 @@ ScrollingList* Page::getMasterMenuForScroll(bool playlist) const {
 }
 
 void Page::scroll(bool forward, bool playlist, float carryTime) {
+	resetScrollLayoutCycles();
 	ScrollingList* masterMenu = getMasterMenuForScroll(playlist);
 	if (!masterMenu) {
 		return;

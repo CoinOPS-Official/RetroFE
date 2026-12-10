@@ -3,6 +3,78 @@
 #include <SDL3/SDL.h>
 #include <array>
 #include <algorithm>
+#include <cmath>
+#include <vector>
+
+// Cached draw runs (vertices + rebased indices + unscaled base alphas) built
+// at Alpha=1.0f so steady and fading frames can issue SDL_RenderGeometry calls
+// without re-shaping text or re-transforming glyphs every frame.
+struct RetainedGeometry {
+    struct Run {
+        SDL_Renderer* renderer = nullptr;
+        SDL_Texture* texture = nullptr;
+        std::vector<SDL_Vertex> vertices;
+        std::vector<float> baseAlphas;
+        std::vector<int> indices;
+    };
+
+    std::vector<Run> runs;
+    float lastAppliedAlpha = 1.0f;
+
+    void clear() {
+        runs.clear();
+        lastAppliedAlpha = 1.0f;
+    }
+
+    bool empty() const {
+        return runs.empty();
+    }
+
+    void append(SDL_Renderer* renderer, SDL_Texture* texture,
+        const SDL_Vertex* vertices, int vertexCount,
+        const int* indices, int indexCount) {
+        if (!vertexCount || !indexCount) return;
+        if (runs.empty() || runs.back().renderer != renderer || runs.back().texture != texture) {
+            runs.push_back(Run{ renderer, texture, {}, {}, {} });
+        }
+        Run& run = runs.back();
+        const int baseVertex = static_cast<int>(run.vertices.size());
+        run.vertices.insert(run.vertices.end(), vertices, vertices + vertexCount);
+        run.baseAlphas.reserve(run.baseAlphas.size() + static_cast<size_t>(vertexCount));
+        for (int i = 0; i < vertexCount; ++i) {
+            run.baseAlphas.push_back(vertices[i].color.a);
+        }
+        run.indices.reserve(run.indices.size() + static_cast<size_t>(indexCount));
+        for (int i = 0; i < indexCount; ++i) {
+            run.indices.push_back(indices[i] + baseVertex);
+        }
+        lastAppliedAlpha = 1.0f;
+    }
+
+    bool draw(float alpha = 1.0f) {
+        const float clamped = std::clamp(alpha, 0.0f, 1.0f);
+        if (clamped <= 0.0f || runs.empty()) return true;
+        if (std::abs(clamped - lastAppliedAlpha) > 1e-5f) {
+            for (auto& run : runs) {
+                const size_t n = run.vertices.size();
+                for (size_t i = 0; i < n; ++i) {
+                    run.vertices[i].color.a = run.baseAlphas[i] * clamped;
+                }
+            }
+            lastAppliedAlpha = clamped;
+        }
+        for (const auto& run : runs) {
+            if (!run.indices.empty()) {
+                if (!SDL_RenderGeometry(run.renderer, run.texture,
+                    run.vertices.data(), static_cast<int>(run.vertices.size()),
+                    run.indices.data(), static_cast<int>(run.indices.size()))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
 
 // A bounded, allocation-free sequence of adjacent geometry runs. Flush before
 // changing render target, viewport, clip, texture blend/filter state, or atlas
@@ -11,6 +83,7 @@
 class GeometryBatch {
 public:
     GeometryBatch() = default;
+    explicit GeometryBatch(RetainedGeometry* capture) : capture_(capture) {}
     GeometryBatch(const GeometryBatch&) = delete;
     GeometryBatch& operator=(const GeometryBatch&) = delete;
 
@@ -68,6 +141,10 @@ public:
             return SDL_SetError("Invalid geometry batch input");
         }
         if (!vertexCount || !indexCount) return true;
+        if (capture_) {
+            capture_->append(renderer, texture, vertices, vertexCount, indices, indexCount);
+            return true;
+        }
         if (renderer_ != renderer || texture_ != texture ||
             vertexCount_ + vertexCount > static_cast<int>(vertices_.size()) ||
             indexCount_ + indexCount > static_cast<int>(indices_.size())) {
@@ -85,6 +162,7 @@ public:
     }
 
     bool flush() {
+        if (capture_) return true;
         bool result = true;
         if (indexCount_) {
             result = SDL_RenderGeometry(renderer_, texture_, vertices_.data(),
@@ -99,6 +177,7 @@ public:
 private:
     std::array<SDL_Vertex, 256 * 4> vertices_;
     std::array<int, 256 * 6> indices_;
+    RetainedGeometry* capture_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     SDL_Texture* texture_ = nullptr;
     int vertexCount_ = 0;

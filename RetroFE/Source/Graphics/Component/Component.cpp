@@ -20,6 +20,74 @@
 #include "../../SDL.h"
 #include "../PageBuilder.h"
 
+#include <cmath>
+
+bool Component::getContentDimensions(const ViewInfo& style, float& width, float& height) {
+    ViewInfo view = style;
+    view.ImageWidth = baseViewInfo.ImageWidth;
+    view.ImageHeight = baseViewInfo.ImageHeight;
+    width = view.ScaledWidth();
+    height = view.ScaledHeight();
+    return std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0;
+}
+
+bool Component::coversFullLayout(const ViewInfo& v, int layoutW, int layoutH) {
+    if (layoutW <= 0 || layoutH <= 0) return false;
+    if (v.Alpha < 1.0f || v.Additive) return false;
+    if (std::fabs(v.Angle) > 0.001f) return false;
+    if (v.ContainerWidth > 0.0f || v.ContainerHeight > 0.0f) return false;
+    const float x = v.XRelativeToOrigin();
+    const float y = v.YRelativeToOrigin();
+    const float w = v.ScaledWidth();
+    const float h = v.ScaledHeight();
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h) &&
+        x <= 0.0f && y <= 0.0f &&
+        (x + w) >= static_cast<float>(layoutW) &&
+        (y + h) >= static_cast<float>(layoutH);
+}
+
+void Component::hashCommonViewInfo(uint64_t& h, const ViewInfo& v) {
+    const uint8_t alpha8 = quantizeAlpha8(v.Alpha);
+    const uint8_t bgAlpha8 = quantizeAlpha8(v.BackgroundAlpha);
+    hashMixU64(h, alpha8);
+    hashMixU64(h, bgAlpha8);
+    if (bgAlpha8 > 0) {
+        hashMixFloatQ(h, v.BackgroundRed, 255.0f);
+        hashMixFloatQ(h, v.BackgroundGreen, 255.0f);
+        hashMixFloatQ(h, v.BackgroundBlue, 255.0f);
+    }
+    hashMixFloatQ(h, v.XRelativeToOrigin());
+    hashMixFloatQ(h, v.YRelativeToOrigin());
+    hashMixFloatQ(h, v.ScaledWidth());
+    hashMixFloatQ(h, v.ScaledHeight());
+    hashMixFloatQ(h, v.Angle, 64.0f);
+    hashMixU64(h, v.Additive ? 1ULL : 0ULL);
+    hashMixU64(h, static_cast<uint64_t>(v.Layer));
+    hashMixFloatQ(h, v.ImageWidth);
+    hashMixFloatQ(h, v.ImageHeight);
+    const uint32_t rgba = (static_cast<uint32_t>(v.textColor.r) << 24) |
+        (static_cast<uint32_t>(v.textColor.g) << 16) |
+        (static_cast<uint32_t>(v.textColor.b) << 8) |
+        static_cast<uint32_t>(v.textColor.a);
+    hashMixU64(h, rgba);
+    hashMixU64(h, v.hasReflection ? 1ULL : 0ULL);
+    if (v.hasReflection) {
+        hashMixU64(h, v.reflectionMask);
+        hashMixU64(h, v.ReflectionDistance);
+        hashMixFloatQ(h, v.ReflectionScale, 256.0f);
+        hashMixFloatQ(h, v.ReflectionAlpha, 255.0f);
+    }
+    if (v.ContainerWidth > 0.0f && v.ContainerHeight > 0.0f) {
+        hashMixU64(h, 1ULL);
+        hashMixFloatQ(h, v.ContainerX);
+        hashMixFloatQ(h, v.ContainerY);
+        hashMixFloatQ(h, v.ContainerWidth);
+        hashMixFloatQ(h, v.ContainerHeight);
+    } else {
+        hashMixU64(h, 0ULL);
+    }
+}
+
 std::map<int, SDL_Texture*> Component::sharedBackgroundTextures_;
 
 Component::Component(Page &p)
@@ -110,9 +178,14 @@ const std::string& Component::getAnimationRequestedType() const {
 
 void Component::triggerEvent(const std::string_view& event, int menuIndex)
 {
+    const int resolvedIndex = (menuIndex > 0 ? menuIndex : 0);
+    if (animationRequested_ &&
+        (!tweens_ || !tweens_->hasNonEmptyAnimation(event, resolvedIndex))) {
+        return;
+    }
     animationRequestedType_ = event;
     animationRequested_     = true;
-    menuIndex_              = (menuIndex > 0 ? menuIndex : 0);
+    menuIndex_              = resolvedIndex;
 }
 
 void Component::setPlaylist(const std::string_view& name)

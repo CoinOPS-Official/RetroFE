@@ -282,9 +282,19 @@ void VideoComponent::syncPlaybackIntent(const VideoSnapshot& snap) {
 
     // Dispatch the persistent state (backend deduplication protects against spam)
     if (desiredState_ == PlaybackTarget::Playing) {
+        if (snap.targetState != IVideo::VideoState::Playing) {
+            LOG_DEBUG("VideoComponent", "Playback intent: instance=" << videoInst_.get()
+                << " play alpha=" << baseViewInfo.Alpha << " monitor=" << monitor_
+                << " list=" << listId_ << " file=" << videoFile_);
+        }
         videoInst_->resume();
     }
     else if (desiredState_ == PlaybackTarget::Paused) {
+        if (snap.targetState != IVideo::VideoState::Paused) {
+            LOG_DEBUG("VideoComponent", "Playback intent: instance=" << videoInst_.get()
+                << " pause alpha=" << baseViewInfo.Alpha << " monitor=" << monitor_
+                << " list=" << listId_ << " file=" << videoFile_);
+        }
         videoInst_->pause();
     }
 }
@@ -396,8 +406,13 @@ bool VideoComponent::update(float dt) {
 }
 
 void VideoComponent::allocateGraphicsMemory() {
+    if (page.isGraphicsSuspended(baseViewInfo.Monitor)) return;
     Component::allocateGraphicsMemory();
     if (videoInst_) return;
+    // Preserve scarce retirement headroom for the selected preview. Components
+    // retain only their current path; retries therefore follow the latest item.
+    if (VideoPool::hasRetiringVideos(monitor_) && !isHighPriority_ &&
+        listId_ != -1 && !canStartBackgroundVideo()) return;
 
     if (!videoFile_.empty()) {
         videoInst_ = VideoFactory::createVideo(
@@ -507,6 +522,10 @@ void VideoComponent::draw() {
 
     if (texture) {
         traceDrawableFrame();
+        if (!softOverlay_ && !hasPerspective_ && !baseViewInfo.hasReflection) {
+            SDL_SetTextureBlendMode(texture,
+                baseViewInfo.Alpha >= 1.0f ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+        }
         SDL_FRect rect = {
             baseViewInfo.XRelativeToOrigin(),
             baseViewInfo.YRelativeToOrigin(),
@@ -527,6 +546,25 @@ void VideoComponent::draw() {
     }
 }
 std::string_view VideoComponent::filePath() { return videoFile_; }
+
+bool VideoComponent::isOpaqueFullLayoutCover(int layoutW, int layoutH) const {
+    return !softOverlay_ &&
+        !hasPerspective_ &&
+        !baseViewInfo.hasReflection &&
+        videoInst_ &&
+        instanceReady_ &&
+        videoInst_->getTexture() != nullptr &&
+        coversFullLayout(baseViewInfo, layoutW, layoutH);
+}
+
+bool VideoComponent::appendRenderState(uint64_t& hash) const {
+    if (quantizeAlpha8(baseViewInfo.Alpha) == 0 && quantizeAlpha8(baseViewInfo.BackgroundAlpha) == 0) {
+        hashMixU64(hash, 0x5649445f484944ULL); // hidden VideoComponent
+        hashMixU64(hash, static_cast<uint64_t>(baseViewInfo.Layer));
+        return true;
+    }
+    return false;
+}
 
 void VideoComponent::beginStartupTrace() {
     if (!videoStartupTimingEnabled()) return;

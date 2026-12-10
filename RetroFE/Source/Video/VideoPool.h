@@ -51,6 +51,7 @@ public:
 
     // Marks a pool for cleanup. If there are no active instances, the pool is erased immediately.
     static void cleanup(int monitor, int listId);
+    static void cleanupMonitor(int monitor);
 
     static void decrementActive(int monitor, int listId);
 
@@ -59,6 +60,8 @@ public:
 
     // Hint the pool that we'd like at least desiredTotal instances available+active.
     static void reserveCapacity(int monitor, int listId, size_t desiredTotal);
+
+    static bool hasRetiringVideos(int monitor);
 
     static bool isShuttingDown() { return shuttingDown_; }
     static bool shuttingDown_;

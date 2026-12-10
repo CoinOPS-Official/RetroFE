@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <functional>
 #include <atomic>
@@ -49,6 +50,10 @@ public:
 
     // Accessors (storage-only)
     std::optional<GlobalGame> getGameById(const std::string& gameId) const;
+    std::optional<uint64_t> getContentHash(const std::string& gameId) const;
+    uint64_t getGlobalRevision() const noexcept { return globalRevision_.load(std::memory_order_acquire); }
+    void registerCollectionQrIds(const std::vector<std::string>& ids);
+    uint64_t getQrRevision() const;
     std::vector<std::string> listGlobalIds() const;                          // convenience
 
 
@@ -75,7 +80,11 @@ private:
     std::atomic<bool> globalRefreshInFlight_{ false };
 
     GlobalHiScoreData global_;                // canonical global store (by gameId)
-    mutable std::shared_mutex globalMutex_;   // guards 'global_'
+    mutable std::shared_mutex globalMutex_;
+    std::unordered_set<std::string> collectionQrIds_;
+    std::unordered_set<std::string> qrCatalogIds_;
+    void ensureCollectionQrPngs_() const;
+    std::atomic<uint64_t> globalRevision_{1};
 
     // HTTP helpers (defined in .cpp; keep header JSON-free)
     static bool httpGet_(const std::string& url, std::string& body, std::string& err);

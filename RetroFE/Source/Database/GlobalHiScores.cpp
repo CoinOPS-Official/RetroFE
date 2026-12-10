@@ -39,8 +39,19 @@
 using json = nlohmann::json;
 using qrcodegen::QrCode;
 
-// --- Single-flight guard so we don't run multiple QR passes concurrently ---
-static std::atomic<bool> gQrEnsureRunning{ false };
+static std::atomic<uint64_t> gQrRevision{ 0 };
+
+struct QrWorkQueue {
+    std::mutex mutex;
+    std::unordered_set<std::string> pending;
+    bool running = false;
+};
+
+static QrWorkQueue& qrWorkQueue() {
+    // The existing detached QR job can outlive frontend teardown.
+    static auto* queue = new QrWorkQueue;
+    return *queue;
+}
 
 namespace {
 }
@@ -472,13 +483,27 @@ static bool isgdShorten_(const std::string& longUrl, const std::string& /*gameId
 	return false;
 }
 
-static void ensureAllQrPngsAsync_(std::vector<std::string> ids) {
-	if (gQrEnsureRunning.exchange(true)) {
-		LOG_INFO("GlobalHiScores", "QR ensure already running; skip new request.");
-		return;
+static void ensureCollectionQrPngsAsync_(const std::vector<std::string>& ids) {
+	auto& queue = qrWorkQueue();
+	{
+		std::lock_guard<std::mutex> guard(queue.mutex);
+		queue.pending.insert(ids.begin(), ids.end());
+		if (queue.running) return;
+		queue.running = true;
 	}
-	std::thread([ids = std::move(ids)]() {
-		try {
+	std::thread([]() {
+		auto& queue = qrWorkQueue();
+		for (;;) {
+			std::unordered_set<std::string> ids;
+			{
+				std::lock_guard<std::mutex> guard(queue.mutex);
+				if (queue.pending.empty()) {
+					queue.running = false;
+					return;
+				}
+				ids.swap(queue.pending);
+			}
+			try {
 			namespace fs = std::filesystem;
 
 
@@ -517,7 +542,16 @@ static void ensureAllQrPngsAsync_(std::vector<std::string> ids) {
 				}
 
 				// 3) save to PNG
-				if (!IMG_SavePNG(surf, outPath.c_str())) {
+				const auto pendingPath = outPath + ".partial";
+				fec.clear();
+				if (IMG_SavePNG(surf, pendingPath.c_str())) {
+					fs::rename(pendingPath, outPath, fec);
+				} else {
+					fec = std::make_error_code(std::errc::io_error);
+				}
+				if (fec) {
+					std::error_code ignored;
+					fs::remove(pendingPath, ignored);
 					++failed;
 					LOG_WARNING("GlobalHiScores", std::string("QR: IMG_SavePNG failed for ")
 						+ gid + " : " + SDL_GetError());
@@ -527,6 +561,7 @@ static void ensureAllQrPngsAsync_(std::vector<std::string> ids) {
 
 				SDL_DestroySurface(surf);
 				++made;
+				gQrRevision.fetch_add(1, std::memory_order_release);
 			}
 
 			LOG_INFO("GlobalHiScores", "QR ensure: made=" + std::to_string(made) +
@@ -536,8 +571,8 @@ static void ensureAllQrPngsAsync_(std::vector<std::string> ids) {
 		catch (const std::exception& e) {
 			LOG_ERROR("GlobalHiScores", std::string("QR ensure exception: ") + e.what());
 		}
-		gQrEnsureRunning.store(false);
-		}).detach();
+		}
+	}).detach();
 }
 
 
@@ -638,6 +673,41 @@ void GlobalHiScores::setGlobalPersistPath(const std::string& path) {
 }
 
 
+uint64_t GlobalHiScores::getQrRevision() const {
+	return gQrRevision.load(std::memory_order_acquire);
+}
+
+void GlobalHiScores::registerCollectionQrIds(const std::vector<std::string>& ids) {
+	bool added = false;
+	{
+		std::unique_lock<std::shared_mutex> lock(globalMutex_);
+		for (const auto& id : ids) {
+			if (!id.empty() && id.size() <= 20 &&
+				std::all_of(id.begin(), id.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+				added |= collectionQrIds_.insert(id).second;
+			}
+		}
+	}
+	if (added) ensureCollectionQrPngs_();
+}
+
+void GlobalHiScores::ensureCollectionQrPngs_() const {
+	std::vector<std::string> eligible;
+	{
+		std::shared_lock<std::shared_mutex> lock(globalMutex_);
+		for (const auto& id : collectionQrIds_) {
+			if (qrCatalogIds_.count(id)) eligible.push_back(id);
+		}
+	}
+	if (eligible.empty()) return;
+	const auto dir = Utils::combinePath(Configuration::absolutePath, "iScored", "qr");
+	std::error_code ec;
+	eligible.erase(std::remove_if(eligible.begin(), eligible.end(), [&](const auto& id) {
+		return std::filesystem::exists(Utils::combinePath(dir, id + ".png"), ec);
+	}), eligible.end());
+	if (!eligible.empty()) ensureCollectionQrPngsAsync_(eligible);
+}
+
 void GlobalHiScores::refreshGlobalAllFromSingleCallAsync(int limit, std::function<void()> onFinish) {
 	// Single-flight guard
 	if (globalRefreshInFlight_.exchange(true)) {
@@ -668,6 +738,7 @@ void GlobalHiScores::refreshGlobalAllFromSingleCallAsync(int limit, std::functio
 				std::unique_lock<std::shared_mutex> lk(globalMutex_);
 				std::unordered_set<std::string> auth(allIds.size());
 				for (auto& p : allIds) auth.insert(p.first);
+				qrCatalogIds_ = auth;
 
 				for (auto it = global_.byId.begin(); it != global_.byId.end(); ) {
 					it = (auth.find(it->first) == auth.end()) ? global_.byId.erase(it) : std::next(it);
@@ -677,6 +748,7 @@ void GlobalHiScores::refreshGlobalAllFromSingleCallAsync(int limit, std::functio
 					gg.gameId = gid;
 					if (!gname.empty()) gg.gameName = gname;
 				}
+				globalRevision_.fetch_add(1, std::memory_order_release);
 			} // unlock
 
 			// --- Step 3: fetch scores (best-effort) ---
@@ -696,28 +768,7 @@ void GlobalHiScores::refreshGlobalAllFromSingleCallAsync(int limit, std::functio
 				// IMPORTANT: Do NOT save here. We might have empty rows in memory on a cold start.
 			}
 
-			// --- Step 4: QR ensure (async fan-out) ---
-			try {
-				namespace fs = std::filesystem;
-				const std::string qrDir = Utils::combinePath(Configuration::absolutePath, "iScored", "qr");
-				std::error_code ec;
-				fs::create_directories(qrDir, ec);
-
-				std::vector<std::string> missing;
-				{
-					std::shared_lock<std::shared_mutex> lk(globalMutex_);
-					missing.reserve(global_.byId.size());
-					for (const auto& kv : global_.byId) {
-						const std::string out = Utils::combinePath(qrDir, kv.first + ".png");
-						if (!fs::exists(out, ec)) missing.push_back(kv.first);
-					}
-				}
-				if (!missing.empty()) ensureAllQrPngsAsync_(std::move(missing));
-				else LOG_INFO("GlobalHiScores", "QR ensure: nothing missing.");
-			}
-			catch (const std::exception& e) {
-				LOG_ERROR("GlobalHiScores", std::string("QR ensure exception: ") + e.what());
-			}
+			ensureCollectionQrPngs_();
 		}
 		catch (const std::exception& e) {
 			LOG_ERROR("GlobalHiScores", std::string("refreshGlobalAllFromSingleCallAsync exception: ") + e.what());
@@ -829,6 +880,7 @@ void GlobalHiScores::ensureEmptyGames_(const std::vector<std::pair<std::string, 
 			it->second.gameName = gname;
 		}
 	}
+	globalRevision_.fetch_add(1, std::memory_order_release);
 }
 
 void GlobalHiScores::ingestIScoredAll_(const std::string& jsonText, int capPerGame) {
@@ -920,6 +972,7 @@ void GlobalHiScores::ingestIScoredAll_(const std::string& jsonText, int capPerGa
 		// Compute new hash (always update it)
 		kv.second.contentHash = computeRowsHash_(kv.second.rows);
 	}
+	globalRevision_.fetch_add(1, std::memory_order_release);
 }
 
 bool GlobalHiScores::loadGlobalCacheFromDisk() {
@@ -974,6 +1027,7 @@ bool GlobalHiScores::loadGlobalCacheFromDisk() {
 
 		std::unique_lock<std::shared_mutex> lk(globalMutex_);
 		global_ = std::move(tmp);
+		globalRevision_.fetch_add(1, std::memory_order_release);
 		return true;
 	}
 	catch (const std::exception& e) {
@@ -1929,6 +1983,13 @@ std::optional<GlobalGame> GlobalHiScores::getGameById(const std::string& gameId)
 	auto it = global_.byId.find(gameId);
 	if (it == global_.byId.end()) return std::nullopt;
 	return it->second;
+}
+
+std::optional<uint64_t> GlobalHiScores::getContentHash(const std::string& gameId) const {
+	std::shared_lock<std::shared_mutex> lk(globalMutex_);
+	auto it = global_.byId.find(gameId);
+	if (it == global_.byId.end()) return std::nullopt;
+	return it->second.contentHash;
 }
 
 std::vector<std::string> GlobalHiScores::listGlobalIds() const {

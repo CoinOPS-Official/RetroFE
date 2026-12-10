@@ -418,7 +418,7 @@ void ReloadableScrollingText::loadText(std::string collection, std::string type,
 		std::string layoutName;
 		config_.getProperty("collections." + collection + ".layout", layoutName);
 		if (layoutName == "") {
-			config_.getProperty(OPTION_LAYOUT, layoutName);
+			layoutName = config_.getString(OPTION_LAYOUT);
 		}
 		textPath = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName, "collections", collection);
 		if (systemMode)

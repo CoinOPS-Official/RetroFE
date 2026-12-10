@@ -34,6 +34,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <set>
+#include <map>
+#include "../../ThirdParty/picosha2/picosha2.h"
 #include <unordered_map>
 #include <cctype>
 #include <cstring>
@@ -43,6 +46,12 @@
 #include <rapidxml_print.hpp>
 #include <sqlite3.h>
 
+#if !defined(_WIN32)
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
+
 namespace fs = std::filesystem;
 
 // ==========================
@@ -50,7 +59,72 @@ namespace fs = std::filesystem;
 // ==========================
 namespace {
 
+    constexpr int metadataImporterVersion = 1;
+
+    static bool readMetadataBytes(const fs::path& path, std::string& bytes) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        return !input.bad();
+    }
+
+    // Nestable transactions let a whole refresh roll back if any source fails.
+    class MetadataSavepoint {
+    public:
+        MetadataSavepoint(sqlite3* db, const char* name) : db_(db), name_(name) {
+            active_ = sqlite3_exec(db_, ("SAVEPOINT " + name_).c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+        }
+        ~MetadataSavepoint() {
+            if (active_) {
+                sqlite3_exec(db_, ("ROLLBACK TO " + name_).c_str(), nullptr, nullptr, nullptr);
+                sqlite3_exec(db_, ("RELEASE " + name_).c_str(), nullptr, nullptr, nullptr);
+            }
+        }
+        bool active() const { return active_; }
+        bool commit() {
+            if (!active_ || sqlite3_exec(db_, ("RELEASE " + name_).c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+            active_ = false;
+            return true;
+        }
+    private:
+        sqlite3* db_;
+        std::string name_;
+        bool active_ = false;
+    };
+
     // ---------- HTTP + caching ----------
+
+    // Fast non-blocking check so offline appliances do not stall on DNS/connect timeouts.
+    static bool hasActiveNetworkInterface() {
+#if !defined(_WIN32)
+        struct ifaddrs* ifaddr = nullptr;
+        if (getifaddrs(&ifaddr) != 0 || !ifaddr) return true;
+        bool online = false;
+        for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr) continue;
+            if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+            if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+            const int family = ifa->ifa_addr->sa_family;
+            if (family == AF_INET) {
+                const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr);
+                const uint32_t addr = ntohl(sin->sin_addr.s_addr);
+                if ((addr & 0xFFFF0000u) == 0xA9FE0000u) continue; // 169.254.0.0/16 link-local
+                online = true;
+                break;
+            }
+            if (family == AF_INET6) {
+                const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(ifa->ifa_addr);
+                if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) || IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
+                online = true;
+                break;
+            }
+        }
+        freeifaddrs(ifaddr);
+        return online;
+#else
+        return true;
+#endif
+    }
 
     struct HttpHeaders {
         std::string etag;
@@ -165,8 +239,8 @@ namespace {
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "RetroFE/1.0 (+libcurl)");
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
         if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeFileCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
@@ -515,19 +589,11 @@ MetadataDatabase::MetadataDatabase(DB& db, Configuration& c)
 MetadataDatabase::~MetadataDatabase() = default;
 
 bool MetadataDatabase::resetDatabase() {
-    sqlite3* handle = db_.handle;
-    char* error = nullptr;
-
-    LOG_INFO("Metadata", "Erasing");
-
-    const char* sql = "DROP TABLE IF EXISTS Meta;";
-    if (sqlite3_exec(handle, sql, nullptr, nullptr, &error) != SQLITE_OK) {
-        std::stringstream ss;
-        ss << "Unable to drop Metadata table. Error: " << (error ? error : "(null)");
-        LOG_ERROR("Metadata", ss.str());
-        return false;
-    }
-    return initialize();
+    MetadataSavepoint reset(db_.handle, "metadata_reset");
+    if (!reset.active()) return false;
+    if (sqlite3_exec(db_.handle,"DROP TABLE IF EXISTS Meta; DROP TABLE IF EXISTS MetaSources;",nullptr,nullptr,nullptr) != SQLITE_OK) return false;
+    if (!initialize()) return false;
+    return reset.commit();
 }
 
 bool MetadataDatabase::initialize() {
@@ -600,17 +666,23 @@ bool MetadataDatabase::initialize() {
             !ensureColumn("mameSoftware")) return false;
     }
 
-    // Always check remotes; merge into local XMLs if remote is newer.
-	bool anyRemoteChanged = false;
-    bool globalHiscoresEnabled = false;
-    config_.getProperty(OPTION_GLOBALHISCORESENABLED, globalHiscoresEnabled);
+    if (sqlite3_exec(db_.handle,
+        "CREATE TABLE IF NOT EXISTS MetaSources(collectionName TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, importerVersion INTEGER NOT NULL, rowCount INTEGER NOT NULL);",
+        nullptr, nullptr, nullptr) != SQLITE_OK) return false;
 
-    if (globalHiscoresEnabled) {
-        anyRemoteChanged = syncAllHyperlistRemotes_();
-    }
-    // Import when DB is stale OR any XML changed on disk
-    if (metadataSchemaChanged || needsRefresh() || anyRemoteChanged) {
-        importAllHyperlists_();
+    bool metadataUpdatesEnabled = true;
+    config_.getProperty(OPTION_METADATAUPDATEENABLED, metadataUpdatesEnabled);
+    const bool remoteChanged = metadataUpdatesEnabled && syncAllHyperlistRemotes_();
+    // Remote checks may rewrite formatting; only the resulting local bytes matter.
+    if (metadataSchemaChanged || needsRefresh(remoteChanged)) {
+        if (!importAllHyperlists_()) {
+            LOG_ERROR("Metadata", "Metadata refresh failed; retaining the previous committed metadata and retrying on a later launch.");
+            sqlite3_stmt* previous = nullptr;
+            const bool prepared = sqlite3_prepare_v2(db_.handle, "SELECT 1 FROM Meta LIMIT 1", -1, &previous, nullptr) == SQLITE_OK;
+            const bool usable = prepared && sqlite3_step(previous) == SQLITE_ROW;
+            sqlite3_finalize(previous);
+            return usable;
+        }
     }
     return true;
 }
@@ -624,6 +696,11 @@ bool MetadataDatabase::updateAndImportHyperlist(const std::string& remoteRawUrl,
     fs::path cache = local; cache += ".remote.cache";
 
     LOG_INFO("Metadata", "update+import: " + localXmlPath + " <- " + remoteRawUrl);
+
+    if (!hasActiveNetworkInterface()) {
+        LOG_INFO("Metadata", "update+import: offline (no active network interface); importing local only");
+        return importHyperlist(localXmlPath, collectionName);
+    }
 
     // 1) Fetch newest into cache
     std::string err;
@@ -640,11 +717,13 @@ bool MetadataDatabase::updateAndImportHyperlist(const std::string& remoteRawUrl,
         LOG_INFO("Metadata", "update+import: cache unchanged (HTTP " + std::to_string(code) + ")");
     }
 
-    // Fallback if no cache exists (rare)
+    // Fallback if no cache exists (e.g., first run but server replied 304)
     if (!fs::exists(cache)) {
-        std::error_code ec; fs::remove(side, ec);
-        err.clear();
-        std::tie(downloaded, code) = fetchIfNewer(remoteRawUrl, cache, side, &err);
+        if (code == 304) {
+            std::error_code ec; fs::remove(side, ec);
+            err.clear();
+            std::tie(downloaded, code) = fetchIfNewer(remoteRawUrl, cache, side, &err);
+        }
         if (!fs::exists(cache)) {
             LOG_WARNING("Metadata", "update+import: no cache available, importing local only");
             return importHyperlist(localXmlPath, collectionName);
@@ -762,58 +841,54 @@ void MetadataDatabase::injectMetadata(CollectionInfo* collection) {
     sqlite3_finalize(stmt);
 }
 
-bool MetadataDatabase::needsRefresh() {
+bool MetadataDatabase::needsRefresh(bool ignoreLock) {
     bool metaLock = false;
     config_.getProperty(OPTION_METALOCK, metaLock);
-    if (metaLock) return false;
-
-    sqlite3* handle = db_.handle;
+    struct Imported { std::string hash; int version; sqlite3_int64 rows; };
+    std::map<std::string, Imported> imported;
     sqlite3_stmt* stmt = nullptr;
-
-    if (sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM Meta;", -1, &stmt, nullptr) != SQLITE_OK) {
-        return true; // table missing
+    if (sqlite3_prepare_v2(db_.handle, "SELECT collectionName,fingerprint,importerVersion,rowCount FROM MetaSources", -1, &stmt, nullptr) != SQLITE_OK) return true;
+    int step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const auto text = [&](int column) { const auto* p = sqlite3_column_text(stmt, column); return p ? std::string(reinterpret_cast<const char*>(p)) : std::string(); };
+        imported.emplace(text(0), Imported{text(1),sqlite3_column_int(stmt,2),sqlite3_column_int64(stmt,3)});
     }
-
-    bool result = true;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        int count = sqlite3_column_int(stmt, 0);
-
-        fs::path metaDbPath = Utils::combinePath(Configuration::absolutePath, "meta.db");
-        fs::path exePath;
-#ifdef WIN32
-        exePath = Utils::combinePath(Configuration::absolutePath, "retrofe", "RetroFE.exe");
-#else
-        exePath = Utils::combinePath(Configuration::absolutePath, "RetroFE");
-        if (!fs::exists(exePath)) {
-            exePath = Utils::combinePath(Configuration::absolutePath, "retrofe");
-        }
-#endif
-        auto metaDbTime = fs::exists(metaDbPath) ? fs::last_write_time(metaDbPath) : fs::file_time_type::min();
-        auto exeTime = fs::exists(exePath) ? fs::last_write_time(exePath) : fs::file_time_type::min();
-        auto metadirTime = timeDir(Utils::combinePath(Configuration::absolutePath, "meta"));
-
-        result = (count == 0 || metaDbTime < metadirTime || exeTime < metadirTime);
-    }
-
     sqlite3_finalize(stmt);
-    return result;
+    if (step != SQLITE_DONE) return true;
+    const auto sources = referencedHyperlists_();
+    if (imported.size() != sources.size()) return true;
+    for (const auto& source : sources) {
+        const auto it = imported.find(source.stem().string());
+        if (it == imported.end() || it->second.version != metadataImporterVersion) return true;
+        stmt = nullptr;
+        if (sqlite3_prepare_v2(db_.handle, "SELECT COUNT(*) FROM Meta WHERE collectionName=?", -1, &stmt, nullptr) != SQLITE_OK) return true;
+        sqlite3_bind_text(stmt, 1, it->first.c_str(), -1, SQLITE_TRANSIENT);
+        const bool rowsMatch = sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int64(stmt,0) == it->second.rows;
+        sqlite3_finalize(stmt);
+        if (!rowsMatch) return true;
+        if (!metaLock || ignoreLock) {
+            std::string bytes;
+            if (!readMetadataBytes(source,bytes) || picosha2::hash256_hex_string(bytes) != it->second.hash) return true;
+        }
+    }
+    return false;
 }
 
 bool MetadataDatabase::importHyperlist(const std::string& hyperlistFile, const std::string& collectionName) {
     config_.setProperty("status", "Scraping data from \"" + hyperlistFile + "\"");
 
-    std::ifstream file(hyperlistFile.c_str());
-    if (!file) {
-        LOG_ERROR("Metadata", "Could not open file: " + hyperlistFile);
+    std::string bytes;
+    if (!readMetadataBytes(fs::path(hyperlistFile), bytes)) {
+        LOG_ERROR("Metadata", "Could not read metadata file: " + hyperlistFile);
         return false;
     }
-
-    std::vector<char> buffer((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::string fingerprint = picosha2::hash256_hex_string(bytes);
+    std::vector<char> buffer(bytes.begin(), bytes.end());
     buffer.push_back('\0');
 
     rapidxml::xml_document<> doc;
     try {
-        doc.parse<0>(buffer.data());
+        doc.parse<rapidxml::parse_validate_closing_tags>(buffer.data());
         rapidxml::xml_node<> const* root = doc.first_node("menu");
         if (!root) {
             LOG_ERROR("Metadata", "Does not appear to be a HyperList file (missing <menu> tag)");
@@ -821,11 +896,14 @@ bool MetadataDatabase::importHyperlist(const std::string& hyperlistFile, const s
         }
 
         sqlite3* handle = db_.handle;
-        char* error = nullptr;
-        if (sqlite3_exec(handle, "BEGIN IMMEDIATE TRANSACTION;", nullptr, nullptr, &error) != SQLITE_OK) {
-            LOG_ERROR("Metadata", std::string("SQL begin failed: ") + (error ? error : "(null)"));
-            return false;
-        }
+        MetadataSavepoint transaction(handle, "metadata_source");
+        if (!transaction.active()) return false;
+        sqlite3_stmt* remove = nullptr;
+        if (sqlite3_prepare_v2(handle, "DELETE FROM Meta WHERE collectionName=?", -1, &remove, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(remove, 1, collectionName.c_str(), -1, SQLITE_TRANSIENT);
+        const bool removed = sqlite3_step(remove) == SQLITE_DONE;
+        sqlite3_finalize(remove);
+        if (!removed) return false;
 
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
@@ -837,7 +915,6 @@ bool MetadataDatabase::importHyperlist(const std::string& hyperlistFile, const s
 
         if (sqlite3_prepare_v2(handle, sql, -1, &stmt, nullptr) != SQLITE_OK) {
             LOG_ERROR("Metadata", "SQL Error preparing insert statement");
-            sqlite3_exec(handle, "ROLLBACK;", nullptr, nullptr, nullptr);
             return false;
         }
 
@@ -873,14 +950,22 @@ bool MetadataDatabase::importHyperlist(const std::string& hyperlistFile, const s
             if (sqlite3_step(stmt) != SQLITE_DONE) {
                 LOG_ERROR("Metadata", "SQL Error executing insert");
                 sqlite3_finalize(stmt);
-                sqlite3_exec(handle, "ROLLBACK;", nullptr, nullptr, nullptr);
-                return false;
+                    return false;
             }
             sqlite3_reset(stmt);
         }
 
         sqlite3_finalize(stmt);
-        sqlite3_exec(handle, "COMMIT;", nullptr, nullptr, nullptr);
+        const char* sourceSql = "INSERT OR REPLACE INTO MetaSources(collectionName,fingerprint,importerVersion,rowCount) VALUES(?,?,?,(SELECT COUNT(*) FROM Meta WHERE collectionName=?))";
+        stmt = nullptr;
+        if (sqlite3_prepare_v2(handle, sourceSql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(stmt, 1, collectionName.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, fingerprint.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 3, metadataImporterVersion);
+        sqlite3_bind_text(stmt, 4, collectionName.c_str(), -1, SQLITE_TRANSIENT);
+        const bool saved = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+        if (!saved || !transaction.commit()) return false;
         config_.setProperty("status", "Saved data from \"" + hyperlistFile + "\"");
         return true;
     }
@@ -896,41 +981,45 @@ bool MetadataDatabase::importHyperlist(const std::string& hyperlistFile, const s
     return false;
 }
 
-fs::file_time_type MetadataDatabase::timeDir(const std::string& path) {
-    fs::file_time_type lastTime = fs::file_time_type::min();
-    if (!fs::exists(path)) return lastTime;
-
-    for (const auto& entry : fs::recursive_directory_iterator(path)) {
-        if (!fs::is_regular_file(entry) && !fs::is_directory(entry)) continue;
-        auto t = fs::last_write_time(entry);
-        if (t > lastTime) lastTime = t;
+std::vector<fs::path> MetadataDatabase::referencedHyperlists_() {
+    std::vector<std::string> collections;
+    config_.childKeyCrumbs("collections", collections);
+    std::set<std::string> types;
+    std::set<std::string> required;
+    for (const auto& collection : collections) {
+        // Match CollectionInfoBuilder: the collection name is the default type.
+        std::string type = collection;
+        const bool explicitType = config_.getProperty("collections." + collection + ".metadata.type", type);
+        if (type.empty()) continue;
+        const fs::path name(type);
+        if (name.filename() != name || type == "." || type == ".." || type.find('\\') != std::string::npos) {
+            LOG_WARNING("Metadata", "Ignoring invalid metadata type for collection " + collection);
+            continue;
+        }
+        types.insert(type);
+        if (explicitType) required.insert(type);
     }
-    return lastTime;
+    std::vector<fs::path> result;
+    const fs::path directory = Utils::combinePath(Configuration::absolutePath, "meta", "hyperlist");
+    for (const auto& type : types) {
+        const fs::path source = directory / (type + ".xml");
+        if (fs::is_regular_file(source) || required.count(type)) result.push_back(source);
+    }
+    return result;
 }
 
 bool MetadataDatabase::importAllHyperlists_() {
-    const std::string hyperListPath = Utils::combinePath(Configuration::absolutePath, "meta", "hyperlist");
-
-    if (!fs::exists(hyperListPath) || !fs::is_directory(hyperListPath)) {
-        LOG_WARNING("MetadataDatabase", "Could not read directory \"" + hyperListPath + "\"");
-        return true; // not fatal
+    const auto sources = referencedHyperlists_();
+    MetadataSavepoint batch(db_.handle, "metadata_batch");
+    if (!batch.active()) return false;
+    // This table contains only imported XML metadata; replace the referenced set atomically.
+    if (sqlite3_exec(db_.handle, "DELETE FROM Meta; DELETE FROM MetaSources;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    for (const auto& source : sources) {
+        LOG_INFO("Metadata", "Importing referenced hyperlist: " + source.string());
+        if (!importHyperlist(source.string(),source.stem().string())) return false;
     }
-
-    size_t imported = 0;
-    for (const auto& entry : fs::directory_iterator(hyperListPath)) {
-        if (!fs::is_regular_file(entry) || entry.path().extension() != ".xml") continue;
-
-        const std::string importFile = entry.path().string();
-        const std::string basename = entry.path().stem().string();
-        const std::string collection = basename.substr(0, basename.find_first_of('.'));
-
-        LOG_INFO("Metadata", "Importing hyperlist: " + importFile);
-        if (importHyperlist(importFile, collection)) {
-            ++imported;
-        }
-    }
-
-    LOG_INFO("Metadata", "HyperList import complete (" + std::to_string(imported) + " file(s)).");
+    if (!batch.commit()) return false;
+    LOG_INFO("Metadata", "Metadata content baseline committed (" + std::to_string(sources.size()) + " source(s)).");
     return true;
 }
 
@@ -942,13 +1031,12 @@ bool MetadataDatabase::syncAllHyperlistRemotes_() {
     if (!fs::exists(hyperListPath) || !fs::is_directory(hyperListPath)) return false;
 
     bool anyChanged = false;
+    if (!hasActiveNetworkInterface()) {
+        LOG_INFO("Metadata", "offline (no active network interface); skipping remote metadata sync");
+        return false;
+    }
 
-    for (const auto& entry : fs::directory_iterator(hyperListPath)) {
-        if (!fs::is_regular_file(entry) || entry.path().extension() != ".xml") continue;
-
-        const fs::path xmlPath = entry.path();
-
-        // Accept "MAME.xml.remote" and "MAME.remote"
+    for (const auto& xmlPath : referencedHyperlists_()) {
         fs::path remote1 = xmlPath; remote1 += ".remote";
         fs::path remote2 = xmlPath.parent_path() / (xmlPath.stem().string() + ".remote");
         fs::path remoteSidecar;
@@ -974,6 +1062,7 @@ bool MetadataDatabase::syncAllHyperlistRemotes_() {
         // If we somehow have no cache (e.g., first run but server replied 304),
         // force a fresh download once by deleting the sidecar and retrying.
         if (!fs::exists(cache)) {
+            if (code != 304) continue;
             std::error_code ec;
             fs::remove(side, ec);
             err.clear();

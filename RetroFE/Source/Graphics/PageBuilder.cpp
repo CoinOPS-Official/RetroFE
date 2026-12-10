@@ -37,6 +37,7 @@
 #include "../Utility/Utils.h"
 #include "../Database/GlobalOpts.h"
 #include <algorithm>
+#include <cmath>
 #include <cfloat>
 #include <fstream>
 #include <sstream>
@@ -46,6 +47,69 @@
 #include <filesystem>
 #include <memory>
 #include <cstring>
+#include <set>
+
+namespace {
+bool validCycleIdentifier(const std::string& value) {
+	return !value.empty() &&
+		value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
+}
+
+std::string selectMonitorLayout(const std::string& basePath) {
+	namespace fs = std::filesystem;
+	const fs::path base(basePath);
+	const auto selector = base.parent_path() / (base.stem().string() + ".variants.xml");
+	std::ifstream file(selector, std::ios::binary);
+	if (!file)
+		return basePath;
+
+	std::vector<char> xml((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	xml.push_back('\0');
+	try {
+		rapidxml::xml_document<> document;
+		document.parse<0>(xml.data());
+		const auto* variants = document.first_node("layoutVariants");
+		const auto* monitorAttr = variants ? variants->first_attribute("monitor") : nullptr;
+		if (!monitorAttr)
+			throw std::invalid_argument("missing monitor");
+		std::size_t parsed = 0;
+		const std::string monitorText = monitorAttr->value();
+		const int monitor = std::stoi(monitorText, &parsed);
+		if (parsed != monitorText.size() || monitor < 0)
+			throw std::invalid_argument("invalid monitor");
+		if (monitor >= SDL::getScreenCount())
+			return basePath;
+
+		const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(SDL::getWindow(monitor)));
+		if (!mode || mode->w <= 0 || mode->h <= 0)
+			return basePath;
+		const double aspect = static_cast<double>(mode->w) / mode->h;
+		for (const auto* variant = variants->first_node("variant"); variant; variant = variant->next_sibling("variant")) {
+			const auto* fileAttr = variant->first_attribute("file");
+			if (!fileAttr)
+				continue;
+			const fs::path filename(fileAttr->value());
+			if (filename != filename.filename() || filename.extension() != ".xml" || filename == selector.filename())
+				continue;
+			if (const auto* attr = variant->first_attribute("minAspect")) {
+				const std::string text = attr->value();
+				const double minimum = std::stod(text, &parsed);
+				if (parsed != text.size() || !std::isfinite(minimum) || minimum <= 0)
+					throw std::invalid_argument("invalid minimum aspect ratio");
+				if (aspect < minimum)
+					continue;
+			}
+			const auto candidate = base.parent_path() / filename;
+			if (fs::is_regular_file(candidate))
+				return candidate.string();
+		}
+	}
+	catch (const std::exception& error) {
+		LOG_WARNING("Layout", "Ignoring " + selector.string() + ": " + error.what());
+	}
+	return basePath;
+}
+}
 
 using namespace rapidxml;
 
@@ -79,8 +143,7 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 	std::string layoutFileAspect;
 	std::string layoutName = layoutKey;
 	std::string layoutPathDefault = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName);
-	bool fixedResLayouts = false;
-	config_.getProperty(OPTION_FIXEDRESLAYOUTS, fixedResLayouts);
+	bool fixedResLayouts = config_.getBool(OPTION_FIXEDRESLAYOUTS, false);
 	namespace fs = std::filesystem;
 
 	// These just prevent repeated logging
@@ -157,6 +220,7 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 			}
 		}
 
+		layoutFile = selectMonitorLayout(layoutFile);
 		// Check if the layout file exists
 		if (fs::exists(layoutFile)) {
 			LOG_INFO("Layout", "Attempting to initialize layout: " + layoutFile);
@@ -165,7 +229,7 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 			// Handle special cases when layout file does not exist
 			if (layoutPath != layoutPathDefault) {
 				if (currentLayoutName != "splash") {
-					layoutFile = Utils::combinePath(layoutPathDefault, currentLayoutName + ".xml");
+					layoutFile = selectMonitorLayout(Utils::combinePath(layoutPathDefault, currentLayoutName + ".xml"));
 					if (fs::exists(layoutFile)) {
 						LOG_INFO("Layout", "Attempting to initialize default layout: " + layoutFile);
 					}
@@ -397,7 +461,7 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 				std::string layoutNameOverride;
 				config_.getProperty("collections." + collectionName + ".layout", layoutNameOverride);
 				if (layoutNameOverride.empty()) {
-					config_.getProperty(OPTION_LAYOUT, layoutNameOverride);
+					layoutNameOverride = config_.getString(OPTION_LAYOUT);
 				}
 				std::string altfile = Utils::combinePath(Configuration::absolutePath, "layouts", layoutNameOverride, std::string(src->value()));
 
@@ -427,6 +491,56 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 				delete page;
 				page = nullptr;
 				continue; // Skip to next layout
+			}
+
+			for (auto* cycle = root->first_node("cycle"); cycle; cycle = cycle->next_sibling("cycle")) {
+				const auto* name = cycle->first_attribute("name");
+				const auto* stateList = cycle->first_attribute("states");
+				std::vector<std::string> states;
+				if (stateList)
+					Utils::listToVector(stateList->value(), states, ',');
+				const std::set<std::string> uniqueStates(states.begin(), states.end());
+				if (!name || !validCycleIdentifier(name->value()) || states.size() < 2 ||
+					uniqueStates.size() != states.size() ||
+					!std::all_of(states.begin(), states.end(), validCycleIdentifier)) {
+					LOG_WARNING("Layout", "Ignoring invalid layout cycle in " + layoutFile);
+					continue;
+				}
+				Page::LayoutCycleConfig cfg;
+				cfg.states = std::move(states);
+				auto parseBoolAttr = [](const xml_attribute<>* attr, bool defaultVal) {
+					if (!attr) return defaultVal;
+					const std::string v = Utils::toLower(attr->value());
+					if (v == "true" || v == "yes" || v == "1") return true;
+					if (v == "false" || v == "no" || v == "0") return false;
+					return defaultVal;
+				};
+				auto parseNonNegFloatAttr = [&](const xml_attribute<>* attr, float defaultVal, const char* attrName) {
+					if (!attr) return defaultVal;
+					const float val = Utils::convertFloat(attr->value());
+					if (val < 0.0f) {
+						LOG_WARNING("Layout", std::string("Negative ") + attrName + " on layout cycle " + name->value() + "; using default");
+						return defaultVal;
+					}
+					return val;
+				};
+				auto parsePosFloatAttr = [&](const xml_attribute<>* attr, float defaultVal, const char* attrName) {
+					if (!attr) return defaultVal;
+					const float val = Utils::convertFloat(attr->value());
+					if (val <= 0.0f) {
+						LOG_WARNING("Layout", std::string("Non-positive ") + attrName + " on layout cycle " + name->value() + "; using default");
+						return defaultVal;
+					}
+					return val;
+				};
+				cfg.idleDelay = parseNonNegFloatAttr(cycle->first_attribute("idleDelay"), 0.0f, "idleDelay");
+				cfg.idleHold = parsePosFloatAttr(cycle->first_attribute("idleHold"), 24.0f, "idleHold");
+				cfg.idleRest = parsePosFloatAttr(cycle->first_attribute("idleRest"), cfg.idleHold, "idleRest");
+				cfg.resetOnScroll = parseBoolAttr(cycle->first_attribute("resetOnScroll"), cfg.idleDelay > 0.0f);
+				cfg.pauseDuringGame = parseBoolAttr(cycle->first_attribute("pauseDuringGame"), true);
+				cfg.resetOnGameEnter = parseBoolAttr(cycle->first_attribute("resetOnGameEnter"), false);
+				if (!page->addLayoutCycle(name->value(), cfg))
+					LOG_WARNING("Layout", "Ignoring conflicting definition of layout cycle " + std::string(name->value()));
 			}
 
 			// Successfully built the page
@@ -619,7 +733,7 @@ bool PageBuilder::buildComponents(xml_node<>* layout, Page* page, const std::str
 			std::string layoutName;
 			config_.getProperty("collections." + collectionName + ".layout", layoutName);
 			if (layoutName.empty()) {
-				config_.getProperty(OPTION_LAYOUT, layoutName);
+				layoutName = config_.getString(OPTION_LAYOUT);
 			}
 			std::string altImagePath = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName, src->value());
 
@@ -680,7 +794,7 @@ bool PageBuilder::buildComponents(xml_node<>* layout, Page* page, const std::str
 			std::string layoutName;
 			config_.getProperty("collections." + collectionName + ".layout", layoutName);
 			if (layoutName.empty()) {
-				config_.getProperty(OPTION_LAYOUT, layoutName);
+				layoutName = config_.getString(OPTION_LAYOUT);
 			}
 
 			bool softOverlay = false;
@@ -1229,6 +1343,25 @@ std::shared_ptr<AnimationEvents> PageBuilder::createTweenInstance(rapidxml::xml_
 	buildTweenSet(tweens.get(), componentXml, "onMenuActionSelectExit", "menuActionSelectExit");
 	buildTweenSet(tweens.get(), componentXml, "onTrackChange", "trackChange");
 
+	for (auto* source : {defaultXml, componentXml}) {
+		if (!source)
+			continue;
+		for (auto* node = source->first_node("onCycle"); node; node = node->next_sibling("onCycle")) {
+			const auto* name = node->first_attribute("name");
+			const auto* stateList = node->first_attribute("state");
+			if (!name || !validCycleIdentifier(name->value()) || !stateList)
+				continue;
+			std::vector<std::string> states;
+			Utils::listToVector(stateList->value(), states, ',');
+			Animation animation;
+			getTweenSet(node, &animation);
+			for (const auto& state : states) {
+				if (validCycleIdentifier(state))
+					tweens->setAnimation(Page::layoutCycleEvent(name->value(), state), -1, animation);
+			}
+		}
+	}
+
 	return tweens;
 }
 
@@ -1456,6 +1589,16 @@ ScrollingList* PageBuilder::buildMenu(xml_node<>* menuXml, Page& page, int monit
 		Utils::toLower(textFallbackXml->value()) == "yes")) {
 		menu->enableTextFallback(true);
 	}
+
+	if (const auto* mode = menuXml->first_attribute("spacingMode")) {
+        const std::string value = Utils::toLower(mode->value());
+        if (value == "content" && menuType == "custom") {
+            const auto* gap = menuXml->first_attribute("spacing");
+            menu->setContentSpacing(gap ? Utils::convertFloat(gap->value()) : 0);
+        } else if (value != "explicit") {
+            LOG_WARNING("Layout", "Content spacing requires a custom menu; unknown spacingMode values use explicit positioning.");
+        }
+    }
 
 	buildViewInfo(menuXml, menu->baseViewInfo);
 
@@ -1851,8 +1994,7 @@ void PageBuilder::getAnimationEvents(const xml_node<>* node, TweenSet& tweens) {
 	xml_attribute<> const* delayXml = node->first_attribute("delay"); // <-- ADDED: Extract the delay node
 	float delayValue = delayXml ? Utils::convertFloat(delayXml->value()) : 0.0f; // <-- ADDED: Convert value or default to 0.0f
 
-	std::string actionSetting;
-	config_.getProperty(OPTION_ACTION, actionSetting);
+	std::string actionSetting = config_.getString(OPTION_ACTION);
 
 	if (!durationXml) {
 		LOG_ERROR("Layout", "Animation set tag missing \"duration\" attribute");

@@ -36,6 +36,10 @@ public:
     bool getProperty(const std::string& key, int &value);
     bool getProperty(const std::string& key, float& value);
     bool getProperty(const std::string& key, bool &value);
+    std::string getString(const std::string& key, const std::string& defaultValue = "");
+    int getInt(const std::string& key, int defaultValue = 0);
+    float getFloat(const std::string& key, float defaultValue = 0.0f);
+    bool getBool(const std::string& key, bool defaultValue = false);
     void childKeyCrumbs(const std::string& parent, std::vector<std::string> &children);
     void setProperty(const std::string& key, const std::string& value);
     void setProperty(const std::string& key, const int& value);

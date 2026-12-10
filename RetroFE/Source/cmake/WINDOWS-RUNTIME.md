@@ -2,6 +2,9 @@
 
 The application runtime is `Build/bin/Release`. Tests and benchmarks go in
 `Build/tests/Release`; they are not part of the application package.
+Top-level `Build/Release`, `Build/Debug` and similar directories are dependency
+library outputs, not runnable application packages. Deploy the complete matching
+`bin/<Configuration>` runtime instead of collecting files from these folders.
 For a release-only configuration, use:
 
 ```powershell

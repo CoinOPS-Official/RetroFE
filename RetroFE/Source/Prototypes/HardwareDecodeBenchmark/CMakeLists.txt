@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.24)
+project(hardware_decode_benchmark LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(GSTREAMER_ROOT "C:/gstreamer/1.0/msvc_x86_64" CACHE PATH "GStreamer SDK")
+set(FFMPEG_ROOT "E:/ffmpeg-9.0.2-full_build-shared" CACHE PATH "FFmpeg SDK")
+add_executable(hardware_decode_benchmark main.cpp)
+target_compile_definitions(hardware_decode_benchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(hardware_decode_benchmark PRIVATE
+  "${GSTREAMER_ROOT}/include/gstreamer-1.0" "${GSTREAMER_ROOT}/include/glib-2.0"
+  "${GSTREAMER_ROOT}/lib/glib-2.0/include" "${FFMPEG_ROOT}/include")
+foreach(lib gstreamer-1.0 gstapp-1.0 gobject-2.0 glib-2.0)
+  find_library(GST_${lib} NAMES ${lib} PATHS "${GSTREAMER_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+  target_link_libraries(hardware_decode_benchmark PRIVATE "${GST_${lib}}")
+endforeach()
+foreach(lib avformat avcodec avutil)
+  find_library(FF_${lib} NAMES ${lib} PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+  target_link_libraries(hardware_decode_benchmark PRIVATE "${FF_${lib}}")
+endforeach()

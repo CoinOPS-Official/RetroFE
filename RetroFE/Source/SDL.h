@@ -89,10 +89,12 @@ public:
         return (index >= 0 && index < screenCount_ ? displayRefresh_[index] : displayRefresh_[0]);
     }
     static bool isMirrorEnabled(int index) {
-        return (index >= 0 && index < screenCount_ ? mirror_[index] : mirror_[0]);
+        if (mirror_.empty()) return false;
+        return (index >= 0 && index < static_cast<int>(mirror_.size()) ? mirror_[index] : mirror_[0]);
     }
     static int getRotation(int index) {
-        return (index >= 0 && index < screenCount_ ? (rotation_[index] & 3) : (rotation_[0] & 3));
+        if (rotation_.empty()) return 0;
+        return (index >= 0 && index < static_cast<int>(rotation_.size()) ? (rotation_[index] & 3) : (rotation_[0] & 3));
     }
 private:
     static bool renderCopyFImpl(GeometryBatch* batch, SDL_Texture* texture, float alpha,
@@ -120,4 +122,5 @@ private:
     static int                         numDisplays_;
 	static int                         screenCount_;    
     static LayoutScaleMode             layoutScaleMode_;
+    static std::vector<LayoutScaleMode> layoutScaleModes_;
 };

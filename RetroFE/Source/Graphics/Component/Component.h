@@ -23,8 +23,13 @@
 #include "../Animate/Tween.h"
 #include "../Animate/AnimationEvents.h"
 #include "../../Collection/Item.h"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <map>
+#include <string_view>
 
 class IVideo;
 
@@ -58,6 +63,8 @@ public:
 	virtual bool update(float dt);
 	virtual void prepareVideoFrame() {}
 	virtual void draw();
+	// Effective unrotated content rectangle under a menu slot's styling.
+	virtual bool getContentDimensions(const ViewInfo& style, float& width, float& height);
 	void setTweens(const std::shared_ptr<AnimationEvents>& set);
 	virtual bool isPlaying();
 	virtual bool isJukeboxPlaying();
@@ -90,6 +97,52 @@ public:
 	virtual std::shared_ptr<IVideo> extractVideo() { return nullptr; }
 	virtual bool recycleAsImage(const std::string& /*newFilePath*/, const std::string & /*newAltPath*/ = "") { return false; }
 	virtual bool recycleAsText(const std::string& /*newText*/) { return false; }
+
+	// Occlusion and dirty-tracking queries for GPU overdraw & secondary-screen skipping.
+	static bool coversFullLayout(const ViewInfo& view, int layoutW, int layoutH);
+	virtual bool isOpaqueFullLayoutCover(int layoutW, int layoutH) const {
+		(void)layoutW;
+		(void)layoutH;
+		return false;
+	}
+	virtual bool isSolidBlackFullLayoutCover(int layoutW, int layoutH) const {
+		(void)layoutW;
+		(void)layoutH;
+		return false;
+	}
+	virtual bool appendRenderState(uint64_t& hash) const {
+		(void)hash;
+		return false;
+	}
+
+	static inline void hashMixU64(uint64_t& h, uint64_t v) noexcept {
+		h ^= v;
+		h *= 1099511628211ULL;
+	}
+	static inline void hashMixBytes(uint64_t& h, const void* data, size_t len) noexcept {
+		const auto* bytes = static_cast<const unsigned char*>(data);
+		for (size_t i = 0; i < len; ++i) {
+			h ^= bytes[i];
+			h *= 1099511628211ULL;
+		}
+	}
+	static inline void hashMixString(uint64_t& h, std::string_view s) noexcept {
+		hashMixU64(h, static_cast<uint64_t>(s.size()));
+		hashMixBytes(h, s.data(), s.size());
+	}
+	static inline void hashMixFloatQ(uint64_t& h, float v, float scale = 16.0f) noexcept {
+		if (!std::isfinite(v)) {
+			hashMixU64(h, 0x9e3779b97f4a7c15ULL);
+			return;
+		}
+		const auto q = static_cast<int64_t>(std::llround(static_cast<double>(v) * static_cast<double>(scale)));
+		hashMixU64(h, static_cast<uint64_t>(q));
+	}
+	static inline uint8_t quantizeAlpha8(float a) noexcept {
+		if (!std::isfinite(a)) return 0;
+		return static_cast<uint8_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f));
+	}
+	static void hashCommonViewInfo(uint64_t& h, const ViewInfo& v);
 
 protected:
 	Page& page;

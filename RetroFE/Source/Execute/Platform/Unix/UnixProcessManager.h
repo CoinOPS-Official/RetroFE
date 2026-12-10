@@ -20,6 +20,7 @@
 #include <sys/types.h> // For pid_t
 
 #include "../IProcessManager.h" // Include the interface we are implementing
+#include "MameExitSession.h"
 
 /**
  * @brief A Unix/POSIX-specific implementation of the IProcessManager interface.
@@ -49,6 +50,8 @@ public:
     UnixProcessManager(const UnixProcessManager&) = delete;
     UnixProcessManager& operator=(const UnixProcessManager&) = delete;
     bool tryGetExitCode(int& outExitCode) const override;
+    static bool finishPendingMameSaves(const FrameTickCallback& tick = {}, const std::string& gameKey = {});
+    void setMameGameKey(std::string key) { mameGameKey_ = std::move(key); }
 
 private:
     pid_t pid_ = -1; // Process ID of the forked child process.
@@ -57,6 +60,9 @@ private:
     std::string executableName_;  // Base name of the launched executable
     std::string workingDirectory_; // Working directory of the launched process
     bool usingFlatpakHostSpawn_ = false; // Monitored child proxies a host AppImage via flatpak-spawn
+    std::shared_ptr<MameExitSession> mameExitSession_;
+    std::string mameGameKey_;
+    bool releaseMameForeground();
     bool isRunning() const;
     static bool isMameExeName(const std::string& exeName);
 

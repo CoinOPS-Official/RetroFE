@@ -156,3 +156,20 @@ Diagnostic mode bypasses log-category filters for FFmpeg messages and the first
 D3D12 frame description per media change, including DXGI format, allocation,
 array slice, flags and producer fence. It does not enable CPU transfer or the
 D3D12 debug layer. Remove the environment variable after collecting the log.
+
+## Asynchronous retirement
+
+Pool-owned FFmpeg videos signal decoder cancellation immediately on release.
+Two dedicated retirement workers join decoders off the UI thread. Objects and
+GPU resources remain alive until completion, then the render thread collects
+one completed object per frame boundary. GPU cleanup can still take time and
+logs durations above 16 ms; decoder retirement above 100 ms is logged separately.
+
+Per-monitor live capacity during retirement is capped at the live count at the
+start of that burst plus four overlap instances. Further allocations return
+without waiting and use the existing component retry/coalescing path. Selected
+previews take precedence over speculative neighbours. SDL teardown explicitly
+drains all retirements before destroying renderers or stopping audio.
+
+Directly constructed, unmanaged FFmpegVideo objects retain synchronous RAII
+destruction. Runtime videos should be created through VideoFactory/VideoPool.

@@ -3,14 +3,15 @@ param(
     [string]$GStreamerRoot = "C:/gstreamer/1.0/msvc_x86_64",
     [switch]$EnableFFmpeg,
     [string]$FFmpegRoot = "C:/ffmpeg",
+    [switch]$SkipOpenHi2TxtUpdate,
     [ValidateSet('Release', 'Debug', 'RelWithDebInfo')]
     [string]$Configuration = 'Release'
 )
 $ErrorActionPreference = 'Stop'
 $BuildDirectory = [System.IO.Path]::GetFullPath($BuildDirectory)
-if (!(Test-Path -LiteralPath "$PSScriptRoot/../ThirdParty/openhi2txt/CMakeLists.txt")) {
-    throw 'OpenHi2txt is missing. Run git submodule update --init --recursive from the repository root.'
-}
+. "$PSScriptRoot/cmake/UpdateOpenHi2Txt.ps1"
+$openhi2txt = Update-OpenHi2Txt -SourceDirectory $PSScriptRoot -SkipRemoteUpdate:$SkipOpenHi2TxtUpdate
+Write-Host "Using OpenHi2Txt $($openhi2txt.Revision)"
 $packages = @(
     @{ Repo='SDL'; Name='SDL3'; Version='3.4.16'; Archive='sdl'; Hash='1A784CB2A5C64D56FE7A62090FE9D242D9865F235E4EA9678F1A6BA4E693E7DE' },
     @{ Repo='SDL_image'; Name='SDL3_image'; Version='3.4.6'; Archive='image'; Hash='03C6B313623EDADF707A7C187E2036A5BE5F12E693025C0697833379970BB4C0' },

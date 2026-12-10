@@ -30,8 +30,7 @@ InputMonitor::InputMonitor(Configuration& config) {
     kb_ = makeKeyboardBackend();
 
     // Check if GameController mode is enabled to allow semantic parsing
-    sdlGameController_ = false;
-    config.getProperty(OPTION_SDLGAMECONTROLLER, sdlGameController_);
+    sdlGameController_ = config.getBool(OPTION_SDLGAMECONTROLLER, false);
     sdlSession_ = std::make_unique<SDLJoystickScopeGuard>(sdlGameController_);
 
     auto trim = [](std::string& s) {

@@ -22,6 +22,7 @@
 #include <string>
 #include <list>
 #include <vector>
+#include <cstdint>
 
 class Component;
 class Configuration;
@@ -119,7 +120,11 @@ public:
     void cleanup();
     void prepareVideoFrames(int monitor);
     void draw(int monitor);
+    bool computeMonitorRenderHash(int monitor, uint64_t& outHash);
     void freeGraphicsMemory();
+    bool suspendGraphicsForMonitor(int monitor);
+    void resumeGraphicsForMonitor(int monitor, bool allocate = true);
+    bool isGraphicsSuspended(int monitor) const;
     void allocateGraphicsMemory();
     void pumpGraphicsPreparation();
     bool isGraphicsReadyForFirstRender() const;
@@ -145,6 +150,20 @@ public:
     void playlistPrevEnter();
     void playlistPrevExit();
     void triggerEventOnAllMenus(const std::string& event);
+    struct LayoutCycleConfig {
+        std::vector<std::string> states;
+        float idleDelay = 0.0f;       // > 0 enables dynamic auto-advance from state 0
+        float idleHold = 24.0f;       // duration for each non-zero state
+        float idleRest = 24.0f;       // duration for state 0 after completing a cycle pass
+        bool resetOnScroll = false;   // reset to state 0 on scroll / playlist / jump
+        bool pauseDuringGame = true;  // hold current state while isLaunched_ is true
+        bool resetOnGameEnter = false;// reset to state 0 on enterGame()
+        bool operator==(const LayoutCycleConfig& other) const = default;
+    };
+    bool addLayoutCycle(const std::string& name, const std::vector<std::string>& states);
+    bool addLayoutCycle(const std::string& name, const LayoutCycleConfig& config);
+    bool advanceLayoutCycle(const std::string& name);
+    static std::string layoutCycleEvent(const std::string& name, const std::string& state);
     void  menuJumpEnter();
     void  menuJumpExit();
     void  attractEnter( );
@@ -215,6 +234,17 @@ public:
     static const int MAX_LAYOUTS = 20; // TODO Put this behind a key 
 
 private:
+    struct LayoutCycle {
+        LayoutCycleConfig config;
+        std::size_t index = 0;
+        bool manualOverride = false;
+        bool completedFirstCycle = false;
+        float timer = 0.0f;
+    };
+    std::map<std::string, LayoutCycle> layoutCycles_;
+    void updateLayoutCycles(float dt);
+    void resetScrollLayoutCycles();
+    void resetGameEnterLayoutCycles();
     void playlistChange();
     std::string lastPlaylistName_;
     std::string collectionName_;
@@ -273,6 +303,7 @@ private:
     std::vector<int> layoutHeightByMonitor_;
     bool jukebox_;
     bool isLaunched_ = false;
+    std::vector<int> suspendedGraphicsMonitors_;
 
     bool cachedIsIdle_{ true };
     bool cachedIsMenuIdle_{ true };

@@ -76,13 +76,59 @@ const std::string& CollectionInfo::getPlaylistTitle(const std::string& id) const
     return title != playlistTitles.end() ? title->second : id;
 }
 
+void CollectionInfo::configureFavoritesFilter()
+{
+    std::string setting;
+    favoritesFilterActive_ = conf_.getProperty("collections." + name + ".favoritesFilterPlaylists", setting) && !setting.empty();
+    completeFavorites_.clear();
+    allowedFavorites_.clear();
+    if (!favoritesFilterActive_) return;
+    auto* visible = playlists["favorites"];
+    if (!visible) return;
+    completeFavorites_ = *visible;
+    std::vector<std::string> sources;
+    Utils::listToVector(setting, sources, ',');
+    for (auto id : sources) {
+        id = Configuration::trimEnds(id);
+        const auto found = playlists.find(id);
+        if (found == playlists.end() || !found->second) continue;
+        for (const auto* item : *found->second)
+            allowedFavorites_.emplace(item->collectionInfo->name, item->name);
+    }
+    visible->erase(std::remove_if(visible->begin(), visible->end(), [&](const Item* item) {
+        return !allowedFavorites_.contains({item->collectionInfo->name, item->name});
+    }), visible->end());
+    LOG_INFO("Collection", "Favorites view for " << name << ": " << visible->size() << " visible, " << completeFavorites_.size() << " saved");
+}
+
+void CollectionInfo::reconcileFavorites(Item* removed)
+{
+    // The view may omit saved favorites. Only an explicit remove deletes from
+    // the backing list; additions merge by collection and ROM identity.
+    auto identity = [](const Item* item) { return std::pair{item->collectionInfo->name, item->name}; };
+    if (removed) {
+        const auto key = identity(removed);
+        completeFavorites_.erase(std::remove_if(completeFavorites_.begin(), completeFavorites_.end(),
+            [&](const Item* item) { return identity(item) == key; }), completeFavorites_.end());
+    }
+    auto& visible = *playlists["favorites"];
+    for (auto* item : visible) {
+        const auto key = identity(item);
+        if (std::none_of(completeFavorites_.begin(), completeFavorites_.end(),
+                [&](const Item* saved) { return identity(saved) == key; }))
+            completeFavorites_.push_back(item);
+    }
+    visible.erase(std::remove_if(visible.begin(), visible.end(), [&](const Item* item) {
+        return !allowedFavorites_.contains(identity(item));
+    }), visible.end());
+}
+
 bool CollectionInfo::saveFavorites(Item* removed)
 {
     bool retval = true;
     if(saveRequest && name != "") {
         std::string playlistCollectionName = name;
-        bool globalFavLast = false;
-        (void)conf_.getProperty(OPTION_GLOBALFAVLAST, globalFavLast);
+        bool globalFavLast = conf_.getBool(OPTION_GLOBALFAVLAST, false);
         if (globalFavLast) {
             playlistCollectionName = "Favorites";
         }
@@ -122,8 +168,10 @@ bool CollectionInfo::saveFavorites(Item* removed)
                 return false;
             }
             std::vector<Item*> saveitems;
-            auto it = playlists["favorites"]->begin();
-            while (it != playlists["favorites"]->end()) {
+            if (favoritesFilterActive_) reconcileFavorites(removed);
+            const auto* savedFavorites = favoritesFilterActive_ ? &completeFavorites_ : playlists["favorites"];
+            auto it = savedFavorites->begin();
+            while (it != savedFavorites->end()) {
                 saveitems.push_back(*it);
                 it++;
             }

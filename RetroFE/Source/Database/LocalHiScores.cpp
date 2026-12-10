@@ -78,6 +78,7 @@ void LocalHiScores::deinitialize() {
         std::unique_lock<std::shared_mutex> lock(scoresCacheMutex_);
         scoresCache_.clear();
     }
+    globalRevision_.fetch_add(1, std::memory_order_release);
     {
         std::unique_lock<std::shared_mutex> lock(definitionKeyCacheMutex_);
         definitionKeyCache_.clear();
@@ -129,7 +130,11 @@ void LocalHiScores::loadHighScores(const std::string& zipPath, const std::string
         for (const auto& persistedScore : persistedScores) {
             HighScoreView data = toHighScoreView(persistedScore.second);
             if (data.tables.empty()) continue;
-            scoresCache_[persistedScore.first] = { std::move(data), 1 };
+            scoresCache_[persistedScore.first] = {
+                std::make_shared<const HighScoreView>(std::move(data)),
+                1,
+                HighScoreUpdateOrigin::Initial
+            };
             ++loaded;
         }
     }
@@ -137,7 +142,16 @@ void LocalHiScores::loadHighScores(const std::string& zipPath, const std::string
         std::unique_lock<std::shared_mutex> lock(definitionKeyCacheMutex_);
         definitionKeyCache_.clear();
     }
+    globalRevision_.fetch_add(1, std::memory_order_release);
     LOG_INFO("LocalHiScores", "OpenHi2txt local cache bulk-loaded " + std::to_string(loaded) + " games.");
+}
+
+LocalHiScores::SharedHighScoreSnapshot LocalHiScores::getSharedTable(const LocalScoreQuery& query) const {
+    const std::string key = definitionKey(query);
+    std::shared_lock<std::shared_mutex> lock(scoresCacheMutex_);
+    auto it = scoresCache_.find(key);
+    if (it == scoresCache_.end()) return {};
+    return it->second;
 }
 
 HighScoreSnapshot LocalHiScores::getTable(const LocalScoreQuery& query) const {
@@ -145,7 +159,11 @@ HighScoreSnapshot LocalHiScores::getTable(const LocalScoreQuery& query) const {
     std::shared_lock<std::shared_mutex> lock(scoresCacheMutex_);
     auto it = scoresCache_.find(key);
     if (it == scoresCache_.end()) return {};
-    return it->second;
+    HighScoreSnapshot copy;
+    if (it->second.view) copy.view = *it->second.view;
+    copy.revision = it->second.revision;
+    copy.origin = it->second.origin;
+    return copy;
 }
 
 uint64_t LocalHiScores::getRevision(const LocalScoreQuery& query) const {
@@ -235,15 +253,18 @@ bool LocalHiScores::runHi2Txt(const LocalScoreQuery& query) {
         LOG_WARNING("LocalHiScores", "OpenHi2txt produced no display tables for " + query.gameName);
         return false;
     }
+    bool changed = false;
     {
         std::unique_lock<std::shared_mutex> lock(scoresCacheMutex_);
         auto& snapshot = scoresCache_[key];
-        if (!viewsEqual(snapshot.view, data)) {
-            snapshot.view = std::move(data);
+        if (!snapshot.view || !viewsEqual(*snapshot.view, data)) {
+            snapshot.view = std::make_shared<const HighScoreView>(std::move(data));
             snapshot.origin = HighScoreUpdateOrigin::FileRefresh;
             ++snapshot.revision;
+            changed = true;
         }
     }
+    if (changed) globalRevision_.fetch_add(1, std::memory_order_release);
     LOG_INFO("LocalHiScores", "Scores updated for " + query.gameName + " using OpenHi2txt.");
     return true;
 }
@@ -337,14 +358,15 @@ void LocalHiScores::applyLiveUpdate(const std::string& frontendName, openhi2txt:
     {
         std::unique_lock<std::shared_mutex> lock(scoresCacheMutex_);
         auto& cached = scoresCache_[update.definitionKey];
-        if (!viewsEqual(cached.view, data)) {
-            cached.view = std::move(data);
+        if (!cached.view || !viewsEqual(*cached.view, data)) {
+            cached.view = std::make_shared<const HighScoreView>(std::move(data));
             cached.origin = origin;
             revision = ++cached.revision;
             changed = true;
         }
     }
     if (changed) {
+        globalRevision_.fetch_add(1, std::memory_order_release);
         LOG_INFO("LocalHiScores", "Live scores updated for " + frontendName + " at revision " + std::to_string(revision) + ".");
     }
 	else {

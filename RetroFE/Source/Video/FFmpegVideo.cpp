@@ -18,6 +18,7 @@
 #endif
 #include "FFmpegVideo.h"
 #include "VideoStartupTiming.h"
+#include "../Utility/ThreadPool.h"
 #include "../Database/Configuration.h"
 #include "../SDL.h"
 #include "../Sound/AudioBus.h"
@@ -73,6 +74,17 @@ extern "C" {
 #include <vector>
 
 namespace {
+// Counts and limits are main-thread-only. A retirement burst keeps its initial
+// ceiling until all old instances have completed, so repeated resets cannot
+// keep increasing the number of live decoders/surfaces.
+struct RetirementState { size_t live = 0, retiring = 0, limit = 0; };
+std::map<int, RetirementState> retirementStates;
+std::mutex retiredMutex;
+std::deque<FFmpegVideo*> retiredReady;
+ThreadPool& retirementPool() {
+    static ThreadPool pool(2);
+    return pool;
+}
 struct Point2D {
     double x, y;
 };
@@ -374,6 +386,7 @@ static void releaseSharedHardware(SDL_Renderer* renderer) {
 } // namespace
 struct FFmpegVideo::Impl {
     int monitor;
+    bool retiring = false; // main-thread lifetime bookkeeping
     mutable std::mutex mutex;
     std::condition_variable wake;
     std::atomic<bool> quit{false};
@@ -509,7 +522,7 @@ struct FFmpegVideo::Impl {
         quit = true;
         ++revision;
         wake.notify_all();
-        worker.join();
+        if (worker.joinable()) worker.join(); // direct/unmanaged-instance fallback
 #ifdef RETROFE_HAVE_EGL_DMABUF
         egl.reset();
 #endif
@@ -1750,8 +1763,85 @@ struct FFmpegVideo::Impl {
         closeMedia();
     }
 };
-FFmpegVideo::FFmpegVideo(int m) : impl_(std::make_unique<Impl>(m)) {}
-FFmpegVideo::~FFmpegVideo() = default;
+FFmpegVideo::FFmpegVideo(int m) : impl_(std::make_unique<Impl>(m)) {
+    ++retirementStates[m].live;
+}
+FFmpegVideo::~FFmpegVideo() {
+    const int monitor = impl_->monitor;
+    const bool retiring = impl_->retiring;
+    // GPU wrappers and surfaces must be gone before releasing capacity.
+    impl_.reset();
+    auto& state = retirementStates[monitor];
+    --state.live;
+    if (retiring && --state.retiring == 0) state.limit = 0;
+}
+void FFmpegVideo::dispose(FFmpegVideo* video) {
+    if (!video) return;
+    SDL_assert(SDL_IsMainThread());
+    auto& p = *video->impl_;
+    auto& state = retirementStates[p.monitor];
+    if (state.retiring == 0) state.limit = state.live + 4;
+    ++state.retiring;
+    p.retiring = true;
+    AudioBus::instance().setGain(p.audio, 0.0f);
+    // Interrupt open/read and wake queue backpressure without taking the decode
+    // mutex or running request(), which also touches renderer-owned resources.
+    p.quit = true;
+    ++p.revision;
+    p.wake.notify_all();
+    const Uint64 start = SDL_GetTicksNS();
+    (void)retirementPool().enqueue([video, start] {
+        // Pair cancellation with the wait mutex off-main. The earlier lock-free
+        // notification can race the decoder entering a condition-variable wait.
+        { std::lock_guard lock(video->impl_->mutex); }
+        video->impl_->wake.notify_all();
+        video->impl_->worker.join();
+        const auto ms = (SDL_GetTicksNS() - start) / 1000000;
+        if (ms > 100)
+            LOG_INFO("FFmpegVideo", "Decoder retirement took " + std::to_string(ms) + " ms off the UI thread");
+        std::lock_guard lock(retiredMutex);
+        retiredReady.push_back(video);
+    });
+}
+size_t FFmpegVideo::pendingRetirements(int monitor) {
+    if (monitor >= 0) return retirementStates[monitor].retiring;
+    size_t total = 0;
+    for (const auto& entry : retirementStates) total += entry.second.retiring;
+    return total;
+}
+bool FFmpegVideo::canCreate(int monitor) {
+    const auto& state = retirementStates[monitor];
+    return !state.retiring || state.live < state.limit;
+}
+void FFmpegVideo::collectRetired(bool all) {
+    SDL_assert(SDL_IsMainThread());
+    do {
+        FFmpegVideo* video;
+        {
+            std::lock_guard lock(retiredMutex);
+            if (retiredReady.empty()) return;
+            video = retiredReady.front();
+            retiredReady.pop_front();
+        }
+        // Worker is joined already. Only renderer/resource cleanup remains.
+        const Uint64 start = SDL_GetTicksNS();
+        delete video;
+        const auto ms = (SDL_GetTicksNS() - start) / 1000000;
+        if (ms > 16)
+            LOG_INFO("FFmpegVideo", "Main-thread retirement cleanup took " + std::to_string(ms) + " ms");
+    } while (all);
+}
+void FFmpegVideo::waitForRetirements() {
+    SDL_assert(SDL_IsMainThread());
+    // Explicit shutdown, renderer recreation or pre-launch release barrier only;
+    // normal frames never wait. Active videos on other monitors are untouched.
+    SDL_PumpEvents();
+    while (pendingRetirements()) {
+        retirementPool().wait();
+        collectRetired(true);
+        SDL_PumpEvents();
+    }
+}
 bool FFmpegVideo::initialize() { return true; }
 bool FFmpegVideo::deInitialize() { return stop(); }
 bool FFmpegVideo::open(const std::string &f) {
@@ -2159,7 +2249,7 @@ void FFmpegVideo::updateFrame() {
                 if (repeat) p.request(p.requested, 0, false, VideoState::Playing, true);
                 return;
             } catch (const std::exception& e) {
-                if (!p.logged) LOG_WARNING("FFmpegVideo", std::string("EGL import unavailable; CPU transfer fallback: ") + e.what());
+                if (!p.logged) LOG_WARNING("FFmpegVideo", std::string("EGL import unavailable; selecting software decode: ") + e.what());
             }
         } else if (p.egl && p.exportDmaBuf && !mapped && !p.logged && f->format == AV_PIX_FMT_VAAPI) {
             LOG_WARNING("FFmpegVideo", "VAAPI DMA-BUF export unavailable; CPU transfer fallback");

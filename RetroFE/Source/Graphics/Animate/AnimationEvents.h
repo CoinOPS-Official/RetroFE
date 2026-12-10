@@ -31,6 +31,7 @@ public:
 
     // C++20: Use std::string_view to avoid allocations during lookups
     Animation* getAnimation(std::string_view tween, int index = -1);
+    bool hasNonEmptyAnimation(std::string_view tween, int index = -1) const;
 
     void setAnimation(const std::string& tween, int index, const Animation& animation);
     void clear();

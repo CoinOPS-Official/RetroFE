@@ -18,6 +18,12 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Update OpenHi2Txt from main
+        id: openhi-rev
+        run: |
+          python3 RetroFE/Source/cmake/update_openhi2txt.py --receipt "${{ runner.temp }}/retrofe-openhi2txt.json"
+          echo "sha=$(git -C RetroFE/ThirdParty/openhi2txt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       # ============================================================
       # Checkout custom MAME fork
       # ============================================================

@@ -16,6 +16,8 @@
 
 
 #include "ScrollingList.h"
+#include "../ContentSpacing.h"
+#include <cmath>
 #include "../Animate/Tween.h"
 #include "../Animate/TweenSet.h"
 #include "../Animate/Animation.h"
@@ -72,7 +74,7 @@ ScrollingList::ScrollingList( Configuration &c,
     , useTextureCaching_(useTextureCaching)
 {
     listId_ = nextListId++;
-    config_.getProperty(OPTION_LAYOUT, layoutName_);
+    layoutName_ = config_.getString(OPTION_LAYOUT);
     imageTypeLC_ = Utils::toLower(imageType_);
 
     // Pre-build the base paths so they are only calculated ONCE
@@ -112,7 +114,98 @@ const std::vector<Item*>& ScrollingList::getItems() const
     return *items_;
 }
 
+void ScrollingList::setContentSpacing(float gap) {
+    contentSpacing_ = true;
+    contentGap_ = std::isfinite(gap) ? std::max(0.0f, gap) : 0;
+    contentViews_.clear();
+}
+
+std::vector<ViewInfo> ScrollingList::buildContentViews(bool rotating, bool forward) {
+    const size_t n = scrollPoints_ ? scrollPoints_->size() : 0;
+    if (!n || selectedOffsetIndex_ >= n) return {};
+    std::vector<ViewInfo> views;
+    std::vector<float> sizes, origins;
+    contentLayoutPending_ = false;
+    for (size_t i = 0; i < n; ++i) {
+        views.push_back(*(*scrollPoints_)[i]);
+        const size_t source = !rotating ? i : (forward ? (i + 1) % n : (i + n - 1) % n);
+        Component* c = components_[source];
+        float w = 0, h = 0;
+        if (!c || !c->getContentDimensions(views.back(), w, h)) {
+            // Fixed XML dimensions reserve video/image space before decoding.
+            // Natural-size assets retry once ready, never by decoding the whole playlist.
+            contentLayoutPending_ = true;
+            w = std::max(0.0f, views.back().Width);
+            h = std::max(0.0f, views.back().Height);
+        }
+        sizes.push_back(horizontalScroll ? w : h);
+        origins.push_back(horizontalScroll ? views.back().XOrigin : views.back().YOrigin);
+    }
+    const ViewInfo& selected = views[selectedOffsetIndex_];
+    const float anchor = horizontalScroll ? selected.X + selected.XOffset : selected.Y + selected.YOffset;
+    const auto positions = ContentSpacing::arrange(sizes, origins, selectedOffsetIndex_, anchor, contentGap_);
+    for (size_t i = 0; i < n; ++i) {
+        if (horizontalScroll) views[i].XOffset = positions[i] - views[i].X;
+        else views[i].YOffset = positions[i] - views[i].Y;
+    }
+    return views;
+}
+
+void ScrollingList::applyContentSpacing() {
+    if (!contentSpacing_ || components_.empty()) return;
+    contentViews_ = buildContentViews();
+    for (size_t i = 0; i < contentViews_.size(); ++i) {
+        if (Component* c = components_[i]) {
+            // Preserve media dimensions and animation state; change only the list axis.
+            if (horizontalScroll) c->baseViewInfo.XOffset = contentViews_[i].XOffset;
+            else c->baseViewInfo.YOffset = contentViews_[i].YOffset;
+        }
+    }
+}
+
+bool ScrollingList::scrollContent(bool forward, float duration) {
+    if (!contentSpacing_) return false;
+    const size_t n = components_.size();
+    if (contentViews_.size() != n) applyContentSpacing();
+    auto destination = buildContentViews(true, forward);
+    if (destination.size() != n || !n) return false;
+    const size_t incoming = forward ? 0 : n - 1;
+    for (size_t i = 0; i < n; ++i) {
+        Component* c = components_[i];
+        if (!c) continue;
+        const size_t next = forward ? (i + n - 1) % n : (i + 1) % n;
+        ViewInfo start = contentViews_[i];
+        if (i == incoming && n > 1) {
+            // Recycled edge item enters from beyond its neighbour, rather than
+            // crossing the entire list from the opposite end of the ring.
+            const size_t neighbour = forward ? n - 1 : 0;
+            start = *(*scrollPoints_)[forward ? n - 1 : 0];
+            float w = 0, h = 0, nw = 0, nh = 0;
+            c->getContentDimensions(start, w, h);
+            Component* other = n > 1 ? components_[neighbour] : nullptr;
+            if (other) other->getContentDimensions(contentViews_[neighbour], nw, nh);
+            const auto& v = contentViews_[neighbour];
+            const float origin = horizontalScroll ? start.XOrigin : start.YOrigin;
+            const float otherOrigin = horizontalScroll ? v.XOrigin : v.YOrigin;
+            const float extent = horizontalScroll ? w : h;
+            const float otherExtent = horizontalScroll ? nw : nh;
+            const float position = horizontalScroll ? v.X + v.XOffset : v.Y + v.YOffset;
+            const float edge = forward
+                ? position + (1 - otherOrigin) * otherExtent + contentGap_ + origin * extent
+                : position - otherOrigin * otherExtent - contentGap_ - (1 - origin) * extent;
+            if (horizontalScroll) start.XOffset = edge - start.X;
+            else start.YOffset = edge - start.Y;
+        }
+        resetTweens(c, (*tweenPoints_)[next], &start, &destination[next], duration);
+        c->baseViewInfo.font = destination[next].font;
+        c->triggerEvent("menuScroll");
+    }
+    contentViews_ = std::move(destination);
+    return true;
+}
+
 void ScrollingList::setItems(std::vector<Item*>* items) {
+    contentViews_.clear();
     items_ = items;
     if (!items_) return;
 
@@ -376,6 +469,7 @@ void ScrollingList::allocateSpritePoints() {
         }
     }
 
+    applyContentSpacing();
     refreshVideoPriorities();
 }
 
@@ -418,6 +512,7 @@ void ScrollingList::reallocateSpritePoints(Page::VideoPoolPolicy videoPoolPolicy
             initializePreservedSlot(i);
         }
 
+        applyContentSpacing();
         refreshVideoPriorities();
         return;
     }
@@ -537,6 +632,7 @@ void ScrollingList::reallocateSpritePoints(Page::VideoPoolPolicy videoPoolPolicy
         VideoPool::releaseVideo(std::move(handoff), monitor, listId_);
     }
 
+    applyContentSpacing();
     refreshVideoPriorities();
 }
 
@@ -562,6 +658,7 @@ void ScrollingList::setPoints(std::vector<ViewInfo*>* scrollPoints,
     clearPoints();
     clearTweenPoints();
 
+    contentViews_.clear();
     scrollPoints_ = scrollPoints;
     tweenPoints_ = std::move(tweenPoints);
 
@@ -755,8 +852,7 @@ void ScrollingList::letterChange(bool increment) {
     // 4. Handle the special case for decrementing ("Previous Letter")
     // This logic aims to jump to the *start* of the previous letter group.
     if (!increment) {
-        bool prevLetterSubToCurrent = false;
-        config_.getProperty(OPTION_PREVLETTERSUBTOCURRENT, prevLetterSubToCurrent);
+        bool prevLetterSubToCurrent = config_.getBool(OPTION_PREVLETTERSUBTOCURRENT, false);
 
         // If the found item is the one right before our original start, the logic might need adjustment.
         const size_t foundItemOriginalIndex = loopIncrement(newIndex, selectedOffsetIndex_, itemSize);
@@ -858,8 +954,7 @@ void ScrollingList::metaChange(bool increment, const std::string& attribute)
     }
 
     if (!increment) {
-        bool prevLetterSubToCurrent = false;
-        config_.getProperty(OPTION_PREVLETTERSUBTOCURRENT, prevLetterSubToCurrent);
+        bool prevLetterSubToCurrent = config_.getBool(OPTION_PREVLETTERSUBTOCURRENT, false);
         if (!prevLetterSubToCurrent || (*items_)[(itemIndex_ + 1 + selectedOffsetIndex_) % itemSize] == startItem) {
             startValue = (*items_)[(itemIndex_ + selectedOffsetIndex_) % itemSize]->getMetaAttribute(attribute);
 
@@ -900,8 +995,7 @@ void ScrollingList::subChange(bool increment)
 
     if (!increment) // For decrement, find the first game of the new sub
     {
-        bool prevLetterSubToCurrent = false;
-        config_.getProperty(OPTION_PREVLETTERSUBTOCURRENT, prevLetterSubToCurrent);
+        bool prevLetterSubToCurrent = config_.getBool(OPTION_PREVLETTERSUBTOCURRENT, false);
         if (!prevLetterSubToCurrent || (*items_)[(itemIndex_ + 1 + selectedOffsetIndex_) % itemSize] == startItem) {
             startname = (*items_)[(itemIndex_ + selectedOffsetIndex_) % itemSize]->collectionInfo->lowercaseName();
 
@@ -955,6 +1049,7 @@ void ScrollingList::cfwLetterSubDown()
 
 void ScrollingList::allocateGraphicsMemory( )
 {
+    if (page.isGraphicsSuspended(baseViewInfo.Monitor)) return;
     Component::allocateGraphicsMemory( );
     scrollPeriod_ = startScrollTime_;
 
@@ -1137,6 +1232,12 @@ bool ScrollingList::update(float dt) {
         }
     }
 
+    if (contentSpacing_ && contentLayoutPending_) {
+        bool scrolling = false;
+        for (size_t i = 0; i < components_.size(); ++i)
+            if (components_[i] && components_[i]->isMenuScrolling()) scrolling = true;
+        if (!scrolling) applyContentSpacing();
+    }
     cachedIdle_ = allIdle;
     cachedAttractIdle_ = allAttractIdle;
 
@@ -1268,6 +1369,7 @@ void ScrollingList::resetTweens(Component* c, const std::shared_ptr<AnimationEve
 }
 
 bool ScrollingList::allocateTexture(size_t componentIndex, size_t fullListIndex) {
+    if (page.isGraphicsSuspended(baseViewInfo.Monitor)) return false;
     if (componentIndex >= components_.size() || fullListIndex >= mediaCache_.size()) return false;
 
     Component* existingComponent = components_[componentIndex];
@@ -1526,7 +1628,7 @@ void ScrollingList::scrollToSelectedIndex(size_t newSelectedIndex, bool forward,
 
     const auto& T = forward ? forwardTween_ : backwardTween_;
 
-    if (T.size() == N) {
+    if (!scrollContent(forward, scrollTime) && T.size() == N) {
         for (size_t index = 0; index < N; ++index) {
             Component* component = components_[index];
             if (!component)
@@ -1606,7 +1708,7 @@ void ScrollingList::scroll(bool forward) {
 
     const auto& T = forward ? forwardTween_ : backwardTween_;
 
-    if (T.size() == N) {
+    if (!scrollContent(forward, scrollPeriod_) && T.size() == N) {
         for (size_t index = 0; index < N; ++index) {
             Component* component = components_[index];
             if (!component)

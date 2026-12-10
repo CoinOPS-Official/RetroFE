@@ -1,3 +1,4 @@
+#include "../Utility/Log.h"
 #include "../Collection/CollectionInfo.h"
 #include "../Collection/CollectionInfoBuilder.h"
 #include "../Collection/Item.h"
@@ -155,6 +156,81 @@ void historyChecks(Configuration& config, const std::filesystem::path& root) {
     std::ofstream(global) << "_Console:same\n_Arcade:same\n";
     builder.updateLastPlayedPlaylist(&arcade, launched, 1);
     require(readLines(global) == std::vector<std::string>{"_Arcade:new"}, "Size one retains only the latest game");
+}
+
+
+void filteredFavoritesChecks(const std::filesystem::path& root) {
+    Configuration config;
+    config.setProperty("firstCollection", std::string("Filtered"));
+    config.setProperty("cyclePlaylist", std::string("vertical,favorites"));
+    config.setProperty("collections.Filtered.favoritesFilterPlaylists", std::string("vertical"));
+    config.setProperty("globalFavLast", false);
+    DB db(":memory:");
+    MetadataDatabase metadata(db, config);
+    CollectionInfoBuilder builder(config, metadata);
+    CollectionInfo owner(config, "Filtered", "", "", "", "");
+    CollectionInfo console(config, "Console", "", "", "", "");
+    Item vertical, horizontal, added, collision, consoleCollision;
+    vertical.name = "vertical"; horizontal.name = "horizontal"; added.name = "added";
+    collision.name = consoleCollision.name = "same";
+    for (auto* item : {&vertical, &horizontal, &added, &collision}) item->collectionInfo = &owner;
+    consoleCollision.collectionInfo = &console;
+    const auto path = root / "collections" / "Filtered" / "playlists";
+    std::filesystem::create_directories(path);
+    std::ofstream(path / "vertical.txt") << "vertical\nadded\nsame\n";
+    std::ofstream(path / "horizontal.txt") << "horizontal\n";
+    std::ofstream(path / "consoles.txt") << "_Console:*\n";
+    std::ofstream(path / "favorites.txt") << "vertical\nhorizontal\n_Console:same\n";
+    auto load = [&]() {
+        auto collection = std::make_unique<CollectionInfo>(config, "Filtered", "", "", "", "");
+        collection->items = {&vertical, &horizontal, &added, &collision, &consoleCollision};
+        builder.addPlaylists(collection.get());
+        return collection;
+    };
+    auto scope = load();
+    require(*scope->playlists["favorites"] == std::vector<Item*>{&vertical},
+        "Filter by collection and ROM identity; console name collision stays hidden");
+    scope->playlists["favorites"]->push_back(&added); added.isFavorite = true; scope->saveRequest = true;
+    require(scope->saveFavorites(), "Save addition with hidden favorites");
+    auto saved = readLines(path / "favorites.txt");
+    require(saved.size() == 4 && std::find(saved.begin(),saved.end(),"_Filtered:horizontal") != saved.end()
+        && std::find(saved.begin(),saved.end(),"_Console:same") != saved.end(),
+        "Adding a vertical favorite preserves horizontal and console favorites");
+    scope->playlists["favorites"]->erase(scope->playlists["favorites"]->begin());
+    vertical.isFavorite = false;
+    require(scope->saveFavorites(&vertical), "Save explicit visible removal");
+    saved = readLines(path / "favorites.txt");
+    require(saved.size() == 3 && std::find(saved.begin(),saved.end(),"_Filtered:vertical") == saved.end(),
+        "Explicit removal changes only the selected favorite");
+    scope = load();
+    require(*scope->playlists["favorites"] == std::vector<Item*>{&added},
+        "Reload after additions and removal keeps filtered view correct");
+    config.setProperty("collections.Filtered.favoritesFilterPlaylists", std::string("vertical,consoles"));
+    scope = load();
+    require(scope->playlists["favorites"]->size() == 2
+        && std::find(scope->playlists["favorites"]->begin(),scope->playlists["favorites"]->end(),&consoleCollision) != scope->playlists["favorites"]->end(),
+        "Filter source not in cycle is loaded, including console wildcard");
+    require(std::none_of(scope->playlistItems.begin(),scope->playlistItems.end(),[](const Item* item){ return item->name=="consoles"; }),
+        "Filter-only source does not become a visible playlist");
+    config.setProperty("collections.Filtered.favoritesFilterPlaylists", std::string("horizontal"));
+    scope = load(); require(*scope->playlists["favorites"] == std::vector<Item*>{&horizontal},
+        "Changing arrangement reveals preserved horizontal favorite");
+    config.setProperty("collections.Filtered.favoritesFilterPlaylists", std::string(""));
+    scope = load(); require(scope->playlists["favorites"]->size() == 3,
+        "Missing or disabled filter preserves existing independent behavior");
+    config.setProperty("collections.Filtered.favoritesFilterPlaylists", std::string("vertical"));
+    std::ofstream(path / "favorites.txt") << "horizontal\n";
+    scope = load(); require(scope->playlists["favorites"]->empty(), "Empty filtered view is valid");
+    require(std::none_of(scope->playlistItems.begin(),scope->playlistItems.end(),[](const Item* item){ return item->name=="favorites"; }),
+        "Empty Favorites follows existing empty-playlist menu behavior");
+    scope->playlists["favorites"]->push_back(&added); scope->saveRequest = true; scope->saveFavorites();
+    saved = readLines(path / "favorites.txt"); require(saved.size()==2, "Adding to empty view preserves hidden saved entries");
+    config.setProperty("cyclePlaylist", std::string("vertical"));
+    scope = load(); require(scope->playlists["favorites"]->size()==1,
+        "Complete Favorites loads even when its menu entry is hidden");
+    require(std::none_of(scope->playlistItems.begin(),scope->playlistItems.end(),[](const Item* item){ return item->name=="favorites"; }),
+        "Loading the backing list does not reveal a hidden Favorites menu");
+    std::cout << "Filtered Favorites persistence and restart checks passed\n";
 }
 
 void loadingChecks(Configuration& config, const std::filesystem::path& root) {
@@ -337,6 +413,145 @@ void metadataAndSortChecks(Configuration& config, const std::filesystem::path& r
     require(info.items.front() == &one, "Updated history values are visible on the next sort");
 }
 
+void referencedMetadataChecks(const std::filesystem::path& root) {
+    const auto previous = Configuration::absolutePath;
+    const auto fixture = root / "referenced-metadata";
+    const auto xml = fixture / "meta" / "hyperlist";
+    std::filesystem::create_directories(xml);
+    const auto write = [&](const char* file, const char* game) {
+        std::ofstream(xml / file) << "<menu><game name=\"" << game
+            << "\"><description>Original</description></game></menu>";
+    };
+    write("MAME.xml", "active"); write("MAMEORIG.xml", "unused");
+    write("theme.xml", "unused-theme"); write("Default.xml", "default");
+    std::ofstream(xml / "theme.xml.remote") << "http://127.0.0.1:1/must-not-fetch";
+    Configuration::absolutePath = fixture.string();
+    Configuration config;
+    config.setProperty("metaLock", false);
+    config.setProperty("globalHiscoresEnabled", true);
+    config.setProperty("collections.Arcade.metadata.type", std::string("MAME"));
+    config.setProperty("collections.Other.metadata.type", std::string("MAME"));
+    config.setProperty("collections.Themes.metadata.type", std::string("MAME"));
+    config.setProperty("collections.Default.list.extensions", std::string("zip"));
+    DB db((fixture / "meta.db").string());
+    require(db.initialize(), "Initialize referenced metadata test DB");
+    MetadataDatabase metadata(db, config);
+    require(metadata.initialize(), "Import referenced metadata");
+    const auto count = [&](const char* collection) {
+        sqlite3_stmt* stmt = nullptr;
+        require(sqlite3_prepare_v2(db.handle, "SELECT COUNT(*) FROM Meta WHERE collectionName=?", -1, &stmt, nullptr) == SQLITE_OK, "Prepare metadata count");
+        sqlite3_bind_text(stmt, 1, collection, -1, SQLITE_TRANSIENT);
+        require(sqlite3_step(stmt) == SQLITE_ROW, "Read metadata count");
+        const int result = sqlite3_column_int(stmt, 0); sqlite3_finalize(stmt); return result;
+    };
+    require(count("MAME") == 1 && count("Default") == 1, "Explicit and default references import");
+    require(count("MAMEORIG") == 0 && count("theme") == 0, "Unreferenced XMLs are not imported");
+    require(!std::filesystem::exists(xml / "theme.xml.remote.cache"), "Unreferenced remote is not fetched");
+    const auto past = std::filesystem::file_time_type::clock::now() - std::chrono::hours(4);
+    for (const auto* name : {"MAME.xml", "Default.xml"}) std::filesystem::last_write_time(xml / name, past);
+    for (const auto* name : {"MAMEORIG.xml", "theme.xml"}) std::filesystem::last_write_time(xml / name, past + std::chrono::hours(12));
+    std::ofstream(xml / "MAME.xml.remote.cache") << "not an import source";
+    std::filesystem::last_write_time(xml / "MAME.xml.remote.cache", past + std::chrono::hours(12));
+    require(sqlite3_exec(db.handle, "UPDATE Meta SET title='Sentinel' WHERE collectionName='MAME'", nullptr, nullptr, nullptr) == SQLITE_OK, "Set freshness sentinel");
+    const auto changes = sqlite3_total_changes(db.handle);
+    require(metadata.initialize(), "Recheck referenced freshness");
+    require(sqlite3_total_changes(db.handle) == changes, "Unused XML and cache dates do not cause imports");
+    config.setProperty("collections.Additional.metadata.type", std::string("theme"));
+    std::filesystem::remove(xml / "theme.xml.remote");
+    require(metadata.initialize() && count("theme") == 1, "New reference activates its XML");
+    Configuration::absolutePath = previous;
+}
+
+void metadataFingerprintChecks(const std::filesystem::path& root) {
+    const auto previous = Configuration::absolutePath;
+    const auto fixture = root / "fingerprint-metadata";
+    const auto xml = fixture / "meta" / "hyperlist";
+    std::filesystem::create_directories(xml);
+    const auto write = [&](const char* file, const std::string& content) { std::ofstream(xml / file, std::ios::binary) << content; };
+    const auto source = [](const char* title) { return std::string("<menu><game name=\"active\"><description>") + title + "</description></game></menu>"; };
+    write("MAME.xml",source("Original")); write("Default.xml",source("Default!"));
+    Configuration::absolutePath = fixture.string();
+    Configuration config;
+    config.setProperty("metaLock", false); config.setProperty("metadataUpdateEnabled", false);
+    config.setProperty("globalHiscoresEnabled", false);
+    config.setProperty("collections.Arcade.metadata.type",std::string("MAME"));
+    config.setProperty("collections.Default.metadata.type",std::string("Default"));
+    DB db((fixture / "meta.db").string()); require(db.initialize(),"Initialize fingerprint DB");
+    MetadataDatabase metadata(db,config); require(metadata.initialize(),"Create fingerprint baseline");
+    const auto value = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr; require(sqlite3_prepare_v2(db.handle,sql,-1,&s,nullptr)==SQLITE_OK,"Prepare fingerprint assertion");
+        require(sqlite3_step(s)==SQLITE_ROW,"Read fingerprint assertion");
+        const auto* text=sqlite3_column_text(s,0); const std::string out=text?reinterpret_cast<const char*>(text):"";
+        sqlite3_finalize(s); return out;
+    };
+    const auto hash = [&] { return value("SELECT fingerprint FROM MetaSources WHERE collectionName='MAME'"); };
+    const auto title = [&] { return value("SELECT title FROM Meta WHERE collectionName='MAME'"); };
+    const auto beforeHash=hash(); require(beforeHash.size()==64,"SHA-256 manifest recorded");
+    const auto stamp=std::filesystem::last_write_time(xml/"MAME.xml");
+    auto changes=sqlite3_total_changes(db.handle);
+    std::filesystem::last_write_time(xml/"MAME.xml",stamp+std::chrono::hours(24*365));
+    require(metadata.initialize() && sqlite3_total_changes(db.handle)==changes,"Future timestamps alone do not import");
+    write("MAME.xml",source("Updated!")); std::filesystem::last_write_time(xml/"MAME.xml",stamp);
+    require(metadata.initialize() && title()=="Updated!" && hash()!=beforeHash,"Equal-size edits with preserved timestamps import");
+    const auto goodHash=hash();
+    write("MAME.xml","<menu><game></menu>");
+    require(!metadata.resetDatabase() && title()=="Updated!" && hash()==goodHash,"Failed explicit reset also preserves working metadata");
+    write("MAME.xml",source("Updated!"));
+
+    write("Default.xml",source("Changed!")); write("MAME.xml","<menu><game></menu>");
+    require(metadata.initialize() && title()=="Updated!" && hash()==goodHash,"Malformed XML preserves committed rows and fingerprints");
+    require(value("SELECT title FROM Meta WHERE collectionName='Default'")=="Default!","Multi-source refresh rolls back earlier imported source");
+    write("MAME.xml",source("Recovered")); require(metadata.initialize() && title()=="Recovered","Corrected XML retries successfully");
+    require(sqlite3_exec(db.handle,"CREATE TRIGGER reject_metadata BEFORE INSERT ON Meta WHEN NEW.title='Rejected' BEGIN SELECT RAISE(ABORT,'test'); END",nullptr,nullptr,nullptr)==SQLITE_OK,"Install failure fixture");
+    const auto recoveredHash=hash(); write("MAME.xml",source("Rejected"));
+    require(metadata.initialize() && title()=="Recovered" && hash()==recoveredHash,"SQL failure preserves metadata and manifest");
+    require(sqlite3_exec(db.handle,"DROP TRIGGER reject_metadata",nullptr,nullptr,nullptr)==SQLITE_OK,"Remove failure fixture");
+    require(metadata.initialize() && title()=="Rejected","SQL failure retries later");
+    std::filesystem::rename(xml/"MAME.xml",xml/"MAME.hidden");
+    require(metadata.initialize() && title()=="Rejected","Missing explicitly referenced XML preserves working data");
+    std::filesystem::rename(xml/"MAME.hidden",xml/"MAME.xml");
+    config.setProperty("metaLock",true); write("MAME.xml",source("Frozen!!"));
+    require(metadata.initialize() && title()=="Rejected","metaLock freezes local content edits");
+    config.setProperty("metaLock",false); require(metadata.initialize() && title()=="Frozen!!","Unlock imports pending edits");
+    write("MAME.xml","<menu/>"); require(metadata.initialize(),"Valid empty source imports");
+    changes=sqlite3_total_changes(db.handle); require(metadata.initialize() && sqlite3_total_changes(db.handle)==changes,"Valid empty source does not import repeatedly");
+    write("MAME.xml",source("Restored")); require(metadata.initialize(),"Restore source");
+    require(sqlite3_exec(db.handle,"DELETE FROM Meta WHERE collectionName='MAME'",nullptr,nullptr,nullptr)==SQLITE_OK,"Simulate missing cached rows");
+    require(metadata.initialize() && title()=="Restored","Missing cached rows repaired despite identical fingerprint");
+    require(sqlite3_exec(db.handle,"UPDATE MetaSources SET importerVersion=-1",nullptr,nullptr,nullptr)==SQLITE_OK,"Simulate importer version change");
+    require(metadata.initialize() && value("SELECT MIN(importerVersion) FROM MetaSources")=="1","Importer version rebuilds cache");
+    config.setProperty("collections.Default.metadata.type",std::string()); require(metadata.initialize(),"Drop reference");
+    require(value("SELECT COUNT(*) FROM Meta WHERE collectionName='Default'")=="0" && value("SELECT COUNT(*) FROM MetaSources WHERE collectionName='Default'")=="0","Removed reference drops metadata and fingerprint together");
+    Configuration::absolutePath=previous;
+}
+
+void startupLoggingChecks(const std::filesystem::path& root) {
+    Logger::deInitialize(); // Safe even before successful initialization.
+    require(Logger::isLevelEnabled("ERROR", "Startup"), "Early errors remain enabled before logging setup");
+    const auto log = root / "startup.log";
+    Configuration config;
+    require(Logger::initialize(log.string(), &config), "Open startup log before configuration import");
+    LOG_ERROR("Startup", "early-configuration-error");
+    config.setProperty("log", std::string("ERROR,,"));
+    require(Logger::initialize(log.string(), &config), "Repeated logging setup is idempotent");
+    LOG_ERROR("Startup", "later-error");
+    LOG_INFO("Startup", "filtered-info");
+    Logger::deInitialize();
+    std::ifstream input(log);
+    const std::string text((std::istreambuf_iterator<char>(input)), {});
+    require(text.find("early-configuration-error") != std::string::npos &&
+        text.find("later-error") != std::string::npos, "Repeated initialization preserves early and later errors");
+    require(text.find("filtered-info") == std::string::npos, "ERROR logging suppresses informational messages");
+    require(!Logger::initialize((root / "missing" / "log.txt").string(), &config), "Unwritable log path fails without redirecting streams");
+    std::ostringstream fallback;
+    auto* previous = std::cerr.rdbuf(fallback.rdbuf());
+    LOG_ERROR("Startup", "fallback-error");
+    std::cerr.rdbuf(previous);
+    require(fallback.str().find("[ERROR] [Startup] fallback-error") != std::string::npos,
+        "Log open failure retains classified stderr diagnostics");
+    Logger::deInitialize();
+}
+
 void startupAndTitleChecks(Configuration& config, const std::filesystem::path& root) {
     const auto directory = root / "directory-snapshot";
     std::filesystem::create_directories(directory / "launchers.local");
@@ -376,7 +591,25 @@ void startupAndTitleChecks(Configuration& config, const std::filesystem::path& r
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && (std::string(argv[1]) == "--prepare-metadata" || std::string(argv[1]) == "--prepare-metadata-online")) {
+        Configuration::absolutePath = std::filesystem::absolute(argv[2]).string();
+        Configuration config; config.setProperty("metaLock",false); config.setProperty("metadataUpdateEnabled",std::string(argv[1]) == "--prepare-metadata-online"); config.setProperty("globalHiscoresEnabled",false);
+        const auto collections=std::filesystem::path(Configuration::absolutePath)/"collections";
+        for (const auto& entry:std::filesystem::directory_iterator(collections)) {
+            if (!entry.is_directory()) continue;
+            const auto name=entry.path().filename().string(); if (name.empty() || name[0]=='_') continue;
+            config.setProperty("collections."+name+".launcher",name);
+            config.import(name,"collections."+name,(entry.path()/"settings.conf").string(),false);
+            for (int n=1;n<16;++n) config.import(name,"collections."+name,(entry.path()/("settings"+std::to_string(n)+".conf")).string(),false);
+            config.import(name,"collections."+name,(entry.path()/"info.conf").string(),false);
+        }
+        DB db((std::filesystem::path(Configuration::absolutePath)/"meta.db").string());
+        require(db.initialize(),"Open metadata preparation database");
+        MetadataDatabase metadata(db,config); require(metadata.initialize(),"Prepare metadata content baseline");
+        std::cout << "Metadata baseline verified\n"; return 0;
+    }
+
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto root = std::filesystem::temp_directory_path() / ("retrofe-collection-tests-" + std::to_string(stamp));
     std::filesystem::create_directories(root);
@@ -387,13 +620,17 @@ int main() {
     menuChecks(config, root);
     historyChecks(config, root);
     loadingChecks(config, root);
+    filteredFavoritesChecks(root);
     playlistTitleChecks(root);
     metadataAndSortChecks(config, root);
     startupAndTitleChecks(config, root);
+    referencedMetadataChecks(root);
+    metadataFingerprintChecks(root);
     PayloadSync::Config payload;
     payload.payloadPath = (root / "missing-payload.txt").string();
     std::atomic<bool> cancelled{true};
     require(!PayloadSync::RunWithConfig(payload, false, &cancelled), "Cancelled sync stops before doing file or network work");
+    startupLoggingChecks(root);
     Configuration::absolutePath = previous;
     std::filesystem::remove_all(root);
     std::cout << "Collection regression checks passed\n";

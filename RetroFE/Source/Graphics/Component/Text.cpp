@@ -26,8 +26,8 @@ Text::Text(const std::string& text, Page& p, FontManager* font, int monitor)
 
 Text::~Text() { Component::freeGraphicsMemory(); }
 
-void Text::deInitializeFonts() { fontInst_->deInitialize(); }
-void Text::initializeFonts() { fontInst_->initialize(); }
+void Text::deInitializeFonts() { measurements_.clear(); fontInst_->deInitialize(); }
+void Text::initializeFonts() { measurements_.clear(); fontInst_->initialize(); }
 
 void Text::setText(const std::string& text, int id) {
     if (getId() == id && textData_ != text) textData_ = text;
@@ -48,26 +48,61 @@ void Text::draw() {
     if (!engine) return;
 
     const float scale = effectiveFontSize / mip->fontSize;
+    ViewInfo measured;
+    if (!contentView(baseViewInfo, measured)) return;
     const float maxW = baseViewInfo.Width < baseViewInfo.MaxWidth && baseViewInfo.Width > 0
         ? baseViewInfo.Width : baseViewInfo.MaxWidth;
-    float shapedWidth = 0;
-    if (!engine->measure(textData_, scale, shapedWidth, false, baseViewInfo.LetterSpacing)) return;
-
-    const float oldW = baseViewInfo.Width;
-    const float oldH = baseViewInfo.Height;
-    baseViewInfo.Width = maxW > 0 ? std::min(shapedWidth, maxW) : shapedWidth;
-    baseViewInfo.Height = (mip->height + 2 * mip->outlinePx) * scale;
-    const float xOrigin = baseViewInfo.XRelativeToOrigin();
-    const float yOrigin = baseViewInfo.YRelativeToOrigin();
-    baseViewInfo.Width = oldW;
-    baseViewInfo.Height = oldH;
-
+    const float xOrigin = measured.XRelativeToOrigin();
+    const float yOrigin = measured.YRelativeToOrigin();
     const int layoutW = page.getLayoutWidthByMonitor(baseViewInfo.Monitor);
     const int layoutH = page.getLayoutHeightByMonitor(baseViewInfo.Monitor);
     SDL_FRect clip{xOrigin, 0, maxW, static_cast<float>(layoutH)};
-    const SDL_FRect* clipPtr = maxW > 0 && shapedWidth > maxW ? &clip : nullptr;
+    const SDL_FRect* clipPtr = maxW > 0 && measurements_.back().width > maxW ? &clip : nullptr;
     engine->drawTransformed(textData_, xOrigin, yOrigin, scale,
         baseViewInfo.textColor, baseViewInfo, layoutW, layoutH, clipPtr);
+}
+
+bool Text::contentView(const ViewInfo& style, ViewInfo& measured) {
+    FontManager* font = style.font ? style.font : fontInst_;
+    if (!font) return false;
+    const float size = style.FontSize > 0 ? style.FontSize : static_cast<float>(font->getMaxFontSize());
+    if (measuredText_ != textData_) {
+        measurements_.clear();
+        measuredText_ = textData_;
+    }
+    auto found = std::find_if(measurements_.begin(), measurements_.end(), [&](const Measurement& m) {
+        return m.font == font && m.size == size && m.tracking == style.LetterSpacing;
+    });
+    if (found == measurements_.end()) {
+        const auto* mip = font->getMipLevelForSize(std::ceil(size));
+        if (!mip || mip->fontSize <= 0) return false;
+        auto* engine = font->getTextEngineAtlas(mip);
+        float width = 0;
+        const float scale = size / mip->fontSize;
+        if (!engine || !engine->measure(textData_, scale, width, false, style.LetterSpacing)) return false;
+        // Animated font sizes must not grow this component's cache indefinitely.
+        if (measurements_.size() >= 16) measurements_.erase(measurements_.begin());
+        measurements_.push_back({font, size, style.LetterSpacing, width,
+            (mip->height + 2 * mip->outlinePx) * scale});
+    } else if (found + 1 != measurements_.end()) {
+        const Measurement value = *found;
+        measurements_.erase(found);
+        measurements_.push_back(value);
+    }
+    const auto& m = measurements_.back();
+    measured = style;
+    const float maxW = style.Width < style.MaxWidth && style.Width > 0 ? style.Width : style.MaxWidth;
+    measured.Width = maxW > 0 ? std::min(m.width, maxW) : m.width;
+    measured.Height = m.height;
+    return true;
+}
+
+bool Text::getContentDimensions(const ViewInfo& style, float& width, float& height) {
+    ViewInfo measured;
+    if (!contentView(style, measured)) return false;
+    width = measured.ScaledWidth();
+    height = measured.ScaledHeight();
+    return std::isfinite(width) && std::isfinite(height) && width >= 0 && height > 0;
 }
 
 bool Text::recycleAsText(const std::string& newText) {

@@ -185,6 +185,7 @@ public:
     void enableTextFallback(bool value);
     void enableTextOnly(bool value);
     void setTextFormat(const std::string& format);
+    void setContentSpacing(float gap);
     bool horizontalScroll{ false };
     void deallocateSpritePoints();
     void allocateSpritePoints();
@@ -231,6 +232,15 @@ private:
 
     std::vector<ResolvedMedia> mediaCache_;
     void precalculateMediaPaths();
+
+    // Resting geometry is calculated only at allocation/scroll boundaries.
+    bool contentSpacing_{ false };
+    float contentGap_{ 0 };
+    bool contentLayoutPending_{ false };
+    std::vector<ViewInfo> contentViews_;
+    std::vector<ViewInfo> buildContentViews(bool rotating = false, bool forward = true);
+    void applyContentSpacing();
+    bool scrollContent(bool forward, float duration);
 
     bool layoutMode_;
     bool commonMode_;

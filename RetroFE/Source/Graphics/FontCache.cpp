@@ -40,7 +40,7 @@ bool FontCache::initialize() const {
     }
     else
     {
-        LOG_WARNING("FontCache", "TTF_Init failed: " + std::string(SDL_GetError()));
+        LOG_ERROR("FontCache", "TTF_Init failed: " + std::string(SDL_GetError()));
         return false;
     }
 }

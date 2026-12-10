@@ -22,6 +22,12 @@ class FFmpegVideo final : public IVideo {
   public:
     explicit FFmpegVideo(int monitor);
     ~FFmpegVideo() override;
+    // Pool-owned instances retire without joining their decoder on the UI thread.
+    static void dispose(FFmpegVideo* video);
+    static void collectRetired(bool all = false);
+    static void waitForRetirements();
+    static size_t pendingRetirements(int monitor = -1);
+    static bool canCreate(int monitor);
     bool initialize() override;
     bool deInitialize() override;
     bool open(const std::string &) override;

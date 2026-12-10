@@ -18,6 +18,12 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Update OpenHi2Txt from main
+        id: openhi-rev
+        run: |
+          python3 RetroFE/Source/cmake/update_openhi2txt.py --receipt "${{ runner.temp }}/retrofe-openhi2txt.json"
+          echo "sha=$(git -C RetroFE/ThirdParty/openhi2txt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       # ============================================================
       # Determine exact RetroFE revision
       # ============================================================
@@ -67,7 +73,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: RetroFE/Build
-          key: retrofe-linux-x64-${{ steps.retrofe-rev.outputs.sha }}-sdl3-v2
+          key: retrofe-linux-x64-${{ steps.retrofe-rev.outputs.sha }}-${{ steps.openhi-rev.outputs.sha }}-sdl3-v3
 
       # ============================================================
       # Restore cached MAME binary

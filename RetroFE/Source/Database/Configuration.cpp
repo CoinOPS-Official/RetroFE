@@ -342,6 +342,35 @@ bool Configuration::getProperty(const std::string& key, bool& value)
 }
 
 
+std::string Configuration::getString(const std::string& key, const std::string& defaultValue)
+{
+    std::string value = defaultValue;
+    getProperty(key, value);
+    return value;
+}
+
+int Configuration::getInt(const std::string& key, int defaultValue)
+{
+    int value = defaultValue;
+    getProperty(key, value);
+    return value;
+}
+
+float Configuration::getFloat(const std::string& key, float defaultValue)
+{
+    float value = defaultValue;
+    getProperty(key, value);
+    return value;
+}
+
+bool Configuration::getBool(const std::string& key, bool defaultValue)
+{
+    bool value = defaultValue;
+    getProperty(key, value);
+    return value;
+}
+
+
 void Configuration::setProperty(const std::string& key, const std::string& value)
 {
     properties_[key] = value;
@@ -491,7 +520,7 @@ bool Configuration::StartLogging(Configuration* config)
 
     if (std::string logFile = Utils::combinePath(Configuration::absolutePath, "log.txt"); !Logger::initialize(logFile, config)) {
         // Can't write to logs give a heads up...
-        fprintf(stderr, "Could not open log: %s for writing!\nRetroFE will now exit...\n", logFile.c_str());
+        fprintf(stderr, "[ERROR] [Logger] Could not open log for writing: %s\n", logFile.c_str());
         //LOG_ERROR("RetroFE", "Could not open \"" + logFile + "\" for writing");
         return false;
     }

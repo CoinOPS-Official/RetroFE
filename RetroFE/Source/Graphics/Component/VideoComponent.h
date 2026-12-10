@@ -46,6 +46,8 @@ public:
     void draw() override;
     void allocateGraphicsMemory() override;
     void freeGraphicsMemory() override;
+    bool isOpaqueFullLayoutCover(int layoutW, int layoutH) const override;
+    bool appendRenderState(uint64_t& hash) const override;
     std::string_view filePath();
 
     // Controls
