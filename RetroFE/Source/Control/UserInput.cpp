@@ -508,18 +508,12 @@ bool UserInput::update(SDL_Event& event) {
                 LOG_ERROR("Input", "Failed to open game controller: " << SDL_GetError());
             } else {
                 SDL_JoystickID id = SDL_GetJoystickID(SDL_GetGamepadJoystick(controller));
-                bool added = false;
-                const unsigned int assigned = controllerSlots_.claim(SDL_GetJoystickPathForID(id), gameControllers_, SDL_GetGamepadName(controller));
-                for (unsigned int i = 0; i < cMaxJoy; i++) {
-                    if (i == assigned) {
-                        gameControllers_[i] = id;
-                        LOG_INFO("Input", "Game controller connected, assigned to slot " << i);
-                        added = true;
-                        break;
-                    }
-                }
-                if (!added) {
-                    LOG_WARNING("Input", "Maximum number of game controllers (" << cMaxJoy << ") reached; new controller ignored");
+                const auto claim = controllerSlots_.claimWithReason(SDL_GetJoystickPathForID(id), gameControllers_, SDL_GetGamepadName(controller));
+                if (claim.slot < cMaxJoy) {
+                    gameControllers_[claim.slot] = id;
+                    LOG_INFO("Input", "Game controller connected, assigned to slot " << claim.slot);
+                } else {
+                    LOG_WARNING("Input", "Game controller " << id << " ignored: " << claim.error);
                     SDL_CloseGamepad(controller);
                 }
             }
@@ -565,18 +559,12 @@ bool UserInput::update(SDL_Event& event) {
                 LOG_ERROR("Input", "Failed to open joystick: " << SDL_GetError());
             } else {
                 SDL_JoystickID id = SDL_GetJoystickID(joy);
-                bool added = false;
-                const unsigned int assigned = controllerSlots_.claim(SDL_GetJoystickPathForID(id), joysticks_, SDL_GetJoystickName(joy));
-                for (unsigned int i = 0; i < cMaxJoy; i++) {
-                    if (i == assigned) {
-                        joysticks_[i] = id;
-                        LOG_INFO("Input", "Joystick connected, assigned to slot " << i);
-                        added = true;
-                        break;
-                    }
-                }
-                if (!added) {
-                    LOG_WARNING("Input", "Maximum number of joysticks (" << cMaxJoy << ") reached; new joystick ignored");
+                const auto claim = controllerSlots_.claimWithReason(SDL_GetJoystickPathForID(id), joysticks_, SDL_GetJoystickName(joy));
+                if (claim.slot < cMaxJoy) {
+                    joysticks_[claim.slot] = id;
+                    LOG_INFO("Input", "Joystick connected, assigned to slot " << claim.slot);
+                } else {
+                    LOG_WARNING("Input", "Joystick " << id << " ignored: " << claim.error);
                     SDL_CloseJoystick(joy);
                 }
             }

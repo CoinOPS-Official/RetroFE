@@ -568,6 +568,8 @@ if(RETROFE_BUILD_TESTING)
     add_executable(retrofe_primary_asset_tests Tests/PrimaryAssetTests.cpp)
     target_link_libraries(retrofe_primary_asset_tests PRIVATE retrofe_core)
     add_test(NAME retrofe_primary_asset_tests COMMAND retrofe_primary_asset_tests)
+    add_executable(retrofe_controller_slots_tests Tests/ControllerSlotsTests.cpp)
+    add_test(NAME retrofe_controller_slots_tests COMMAND retrofe_controller_slots_tests)
     add_executable(retrofe_dmabuf_attribute_tests Tests/DmaBufAttributeTests.cpp)
     add_test(NAME retrofe_dmabuf_attribute_tests COMMAND retrofe_dmabuf_attribute_tests)
 
