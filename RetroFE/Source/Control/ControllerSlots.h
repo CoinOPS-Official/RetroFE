@@ -88,6 +88,16 @@ public:
 
     template<typename IDs>
     unsigned claim(const char* devicePath, const IDs& occupied, const char* deviceName = nullptr) {
+        return claimWithReason(devicePath, occupied, deviceName).slot;
+    }
+
+    struct ClaimResult {
+        unsigned slot;
+        const char* error = nullptr;
+    };
+
+    template<typename IDs>
+    ClaimResult claimWithReason(const char* devicePath, const IDs& occupied, const char* deviceName = nullptr) {
         const std::string path = devicePath ? devicePath : "";
         const auto key = identity(path);
         if (!key.empty()) {
@@ -97,19 +107,23 @@ public:
                 if (!occupied[slot]) {
                     paths_[slot] = path;
                     if (deviceName) names_[slot] = clean(deviceName);
-                    save(); return slot;
+                    save(); return {slot};
                 }
-                return Count;
+                return {Count, "controller identity already in use by a connected device"};
             }
         }
         for (unsigned i = 0; i < Count; ++i) {
             if (!occupied[i] && keys_[i].empty()) {
                 paths_[i] = path; keys_[i] = key;
                 names_[i] = deviceName ? clean(deviceName) : "";
-                save(); return i;
+                save(); return {i};
             }
         }
-        return Count;
+        // A disconnected player keeps their reservation for reconnection.
+        for (unsigned i = 0; i < Count; ++i) {
+            if (!occupied[i]) return {Count, "no free slot (disconnected controllers still have reservations)"};
+        }
+        return {Count, "all controller slots are occupied"};
     }
 
     void release(unsigned slot) {
