@@ -465,6 +465,9 @@ Page* PageBuilder::buildPage(const std::string& collectionName, bool /* defaultT
 				}
 				std::string altfile = Utils::combinePath(Configuration::absolutePath, "layouts", layoutNameOverride, std::string(src->value()));
 
+				// Content made on Windows may differ in letter case (no-op on Windows)
+				file = Utils::resolvePathNoCase(file);
+				altfile = Utils::resolvePathNoCase(altfile);
 				auto* soundObj = new Sound(file, altfile);
 				std::string soundType = type->value();
 
@@ -736,6 +739,10 @@ bool PageBuilder::buildComponents(xml_node<>* layout, Page* page, const std::str
 				layoutName = config_.getString(OPTION_LAYOUT);
 			}
 			std::string altImagePath = Utils::combinePath(Configuration::absolutePath, "layouts", layoutName, src->value());
+
+			// Content made on Windows may differ in letter case (no-op on Windows)
+			imagePath = Utils::resolvePathNoCase(imagePath);
+			altImagePath = Utils::resolvePathNoCase(altImagePath);
 
 			bool additive = additiveXml ? (Utils::toLower(additiveXml->value()) == "true" || Utils::toLower(additiveXml->value()) == "yes") : false;
 			// Check existence of either imagePath or altImagePath

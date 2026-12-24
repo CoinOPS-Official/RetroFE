@@ -60,6 +60,10 @@ public:
     static std::string getFileName(const std::string& filePath);
     static bool findMatchingFile(const std::string& prefix, const std::vector<std::string>& extensions, std::string& file);
     static bool findMatchingFile(std::string_view prefixNoExt, const std::string_view* extsBegin, const std::string_view* extsEnd, std::string& outPath);
+    // Linux/macOS: if 'path' does not exist, find it ignoring letter case (content made on
+    // Windows, e.g. layout asks for videoFull, folder is videoFULL). Returns 'path' unchanged
+    // when it exists or nothing matches. Windows: returns 'path'. Results are cached.
+    static std::string resolvePathNoCase(const std::string& path);
     static void coarseSleep(double seconds_to_sleep);
     static void preciseSleep(double seconds_to_sleep);
     static std::string toLower(const std::string& inputStr);
@@ -165,6 +169,16 @@ private:
 
     // NEW: guard cache structures (safe even if you currently run single-threaded)
     static std::shared_mutex fileCacheMutex;
+
+#ifndef _WIN32
+    // Case-insensitive fallback (non-Windows): requested path -> real path ("" = no match),
+    // and per folder: lower-case file name -> real file name (built on the first miss).
+    using LowerIndex = std::unordered_map<std::string, std::string>;
+    static std::unordered_map<std::string, std::string> noCaseCache;
+    static std::unordered_map<std::string, std::shared_ptr<const LowerIndex>> lowerIndexCache;
+    static std::shared_ptr<const LowerIndex> getLowerIndex(const std::filesystem::path& directory,
+                                                           const std::shared_ptr<const FileSet>& files);
+#endif
 
     // NEW: normalize directory keys (fixes "ghost cache" on Windows)
     static std::filesystem::path normalizeCacheKey(const std::filesystem::path& p);
