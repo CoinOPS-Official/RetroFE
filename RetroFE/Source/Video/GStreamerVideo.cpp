@@ -291,6 +291,54 @@ gboolean GStreamerVideo::busCallback(
 				break;
 			}
 
+			// Steam Deck: a cold pipeline can finish its preroll without the
+			// appsink preroll callback delivering a current-epoch sample (seen
+			// with FW27's one-frame marqueeSD MP4s on fresh pool instances after
+			// a playlist change). A one-frame clip never produces a later
+			// sample, so the URI switch would stay "in flight" forever and the
+			// instance would only coalesce later requests (blank marquees).
+			// Recover the preroll sample the appsink is still holding.
+			// awaitingInitialPreroll_ was still set, so no preroll callback has
+			// staged a sample for this switch. Do not gate on startupSampleNs_:
+			// it is only reset by play(), so a reused pool instance would skip
+			// the recovery (seen 2026-12-08: every stalled marqueeSD switch).
+			if (video->videoSink_)
+			{
+				GstSample* s = gst_app_sink_try_pull_preroll(
+					GST_APP_SINK(video->videoSink_), 0);
+				if (s && video->acceptRetargetVideoSample(epoch)) {
+					Uint64 unset = 0;
+					video->startupSampleNs_.compare_exchange_strong(unset, SDL_GetTicksNS());
+					VideoDim currentDim = video->dimensions_.load(std::memory_order_acquire);
+					if (currentDim.w <= 0 || currentDim.h <= 0) {
+						if (GstCaps* caps = gst_sample_get_caps(s)) {
+							GstVideoInfo info;
+							if (gst_video_info_from_caps(&info, caps)) {
+								video->dimensions_.store(
+									{ GST_VIDEO_INFO_WIDTH(&info), GST_VIDEO_INFO_HEIGHT(&info) },
+									std::memory_order_release);
+							}
+						}
+					}
+					GstSample* oldSample = nullptr;
+					{
+						std::lock_guard<std::mutex> lock(video->sampleMutex_);
+						oldSample = std::exchange(video->stagedSample_.sample, s);
+						video->stagedSample_.epoch = epoch;
+					}
+					if (oldSample)
+						gst_sample_unref(oldSample);
+				}
+				else if (s) {
+					gst_sample_unref(s);
+				}
+				else {
+					// Preroll finished with no picture for this switch (FW27
+					// one-frame marqueeSD clips). Let the watchdog retry now.
+					video->emptyPrerollEpoch_.store(epoch, std::memory_order_release);
+				}
+			}
+
 			// playbin3 does not expose legacy playbin's n-video property. If a
 			// video preroll/sample has already crossed appsink, that callback has
 			// set hasVideoStream_. Otherwise this ASYNC_DONE path primarily serves
@@ -1497,6 +1545,13 @@ void GStreamerVideo::runUriPumpOnControl() {
         (preserveReady && playbackState_.load(std::memory_order_acquire) == PlaybackState::Playing)
         ? GST_STATE_PLAYING
         : GST_STATE_PAUSED;
+
+    // Steam Deck: when the switch ends in PAUSED, record that, so a Playing
+    // state carried over from the previous URI can never make the component's
+    // resume() a no-op (video stuck on its first frame; seen in FW27's
+    // full-screen attract videos before milestone 8 started PLAYING directly).
+    if (targetState == GST_STATE_PAUSED)
+        playbackState_.store(PlaybackState::Paused, std::memory_order_release);
 
     const GstStateChangeReturn ret =
         gst_element_set_state(
@@ -3038,6 +3093,70 @@ void GStreamerVideo::updateFrame() {
 		textureValid_.store(true, std::memory_order_release);
 		logStartupTiming();
 	}
+}
+
+void GStreamerVideo::switchWatchdog() {
+	// Main thread. A URI switch whose first frame never arrives (seen with
+	// FW27's one-frame marqueeSD MP4s after playlist changes: the instance ends
+	// up Idle with the switch still "in flight") would otherwise coalesce every
+	// later request forever and the slot stays blank. After 1.5 s, abandon the
+	// switch and restart the latest target from READY (cold preroll).
+	std::string stalledFile;
+	{
+		std::lock_guard<std::mutex> lock(retargetMutex_);
+		if (!retargetInFlight_ || switchingRetargetEpoch_ == 0) {
+			watchEpoch_ = 0;
+			return;
+		}
+		const uint64_t now = SDL_GetTicks();
+		if (switchingRetargetEpoch_ != watchEpoch_) {
+			watchEpoch_ = switchingRetargetEpoch_;
+			watchStartMs_ = now;
+			if (switchingRetargetRequestId_ != watchRequestId_) {
+				watchRequestId_ = switchingRetargetRequestId_;
+				watchRetries_ = 0;
+			}
+			return;
+		}
+		const PipelineLifecycle life = lifecycle_.load(std::memory_order_acquire);
+		// Still prerolling: give it 1.5 s. Preroll already finished (Ready/Idle)
+		// without a frame for this switch: nothing more will arrive, so retry
+		// after 250 ms instead of leaving the slot blank.
+		uint64_t limitMs = (life == PipelineLifecycle::Starting) ? 1500 : 250;
+		if (emptyPrerollEpoch_.load(std::memory_order_acquire) == switchingRetargetEpoch_)
+			limitMs = 20;
+		if (now - watchStartMs_ < limitMs || watchRetries_ >= 3)
+			return;
+		watchWaitedMs_ = now - watchStartMs_;
+		if (life == PipelineLifecycle::Draining || life == PipelineLifecycle::Stopping || !pipeline_)
+			return;
+		++watchRetries_;
+		stalledFile = switchingRetargetFile_;
+		if (desiredRetargetFile_.empty())
+			desiredRetargetFile_ = stalledFile;
+		retargetInFlight_ = false;
+		switchingRetargetFile_.clear();
+		switchingRetargetRequestId_ = 0;
+		switchingRetargetEpoch_ = 0;
+		watchEpoch_ = 0;
+	}
+	LOG_DEBUG("GStreamerVideo", "URI switch got no first frame after " + std::to_string(watchWaitedMs_) + " ms (lifecycle=" +
+		std::to_string(static_cast<int>(lifecycle_.load())) + " try " + std::to_string(watchRetries_) +
+		"); restarting cold: " + stalledFile);
+	releaseTransitionPermit("stalled switch watchdog");
+	loopsFinished_.store(false, std::memory_order_release);
+	std::weak_ptr<GStreamerVideo> weak = weak_from_this();
+	enqueueControl([weak]() {
+		auto self = weak.lock();
+		if (!self || !self->pipeline_) return;
+		const auto life = self->lifecycle_.load(std::memory_order_acquire);
+		if (life == PipelineLifecycle::Draining || life == PipelineLifecycle::Stopping) return;
+		gst_element_set_state(self->pipeline_, GST_STATE_READY);
+		self->actualGstState_.store(GST_STATE_READY, std::memory_order_release);
+		if (life == PipelineLifecycle::Ready || life == PipelineLifecycle::Failed)
+			self->lifecycle_.store(PipelineLifecycle::Idle, std::memory_order_release);
+	});
+	scheduleUriPump();
 }
 
 void GStreamerVideo::logStartupTiming() {
