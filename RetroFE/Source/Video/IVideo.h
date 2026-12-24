@@ -77,6 +77,8 @@ public:
     virtual SDL_Texture* getTexture() const = 0;
     virtual bool usingGpuTexture() const = 0;
     virtual uint64_t gpuFrameCount() const = 0;
+    // Steam Deck: restart a URI switch that never produced its first frame.
+    virtual void switchWatchdog() {}
     virtual void updateFrame() = 0; // Renamed from draw()
     virtual VideoDim getDimensions() = 0;
     virtual void setSoftOverlay(bool value) = 0;

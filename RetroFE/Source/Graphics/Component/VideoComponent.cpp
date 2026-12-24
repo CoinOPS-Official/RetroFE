@@ -22,6 +22,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "../../Graphics/ViewInfo.h"
@@ -301,13 +302,38 @@ void VideoComponent::syncPlaybackIntent(const VideoSnapshot& snap) {
 
 bool VideoComponent::update(float dt) {
     bool visibleNow = checkVisibility();
+    if (videoInst_ && instanceReady_)
+        videoInst_->switchWatchdog();
 
     // 1. Fast-abort if hidden (Lazy Activation)
     if (!visibleNow) {
         pendingVideoRetry_ = false; // Drop retries if user scrolls past
         // Existing hidden streams can pause normally. New background work waits
         // for visible first frames and is limited to one outstanding preroll.
-        if (listId_ != -1 && !instanceReady_ && !canStartBackgroundVideo()) return Component::update(dt);
+        //
+        // Steam Deck fix (2026-12-08): a hidden list slot does not start a URI
+        // switch at all, not even the selected (high-priority) one. A hidden
+        // instance is paused by computeDesiredIntent(), so its switch produces
+        // no first sample and keeps one of the MAX_CONCURRENT_TRANSITIONS_PER_MONITOR
+        // permits until the layout fades it in (e.g. FW27's full-screen attract
+        // video, alpha 0 for 5-17 s). Visible slots then queue for the last permit
+        // (videos stuck on their first frame) and the late slot first presents
+        // the previous game's frame. The switch now starts when the slot becomes
+        // visible (~60 ms CPU startup, inside a fade-in).
+        // RETROFE_VIDEO_HIDDEN_PRELOAD=1 restores the original behaviour.
+        static const bool hiddenPreload = [] {
+            const char* v = std::getenv("RETROFE_VIDEO_HIDDEN_PRELOAD");
+            return v && *v && *v != '0';
+        }();
+        if (listId_ != -1 && !instanceReady_ && (!hiddenPreload || !canStartBackgroundVideo())) {
+            // A retained instance can still be playing the previous item's
+            // media; pause it like the normal hidden path would (otherwise it
+            // keeps decoding hidden, and its stale Playing state makes the next
+            // resume() a no-op after the URI switch leaves the pipeline PAUSED).
+            if (videoInst_ && videoInst_->isPipelineReady())
+                videoInst_->pause();
+            return Component::update(dt);
+        }
         if (listId_ == -1 && !videoInst_) return Component::update(dt);
     }
 
@@ -486,7 +512,11 @@ void VideoComponent::prepareVideoFrame() {
         return;
     }
 
-    if (videoInst_->isPipelineReady()) {
+    // A one-frame video (e.g. FW27 marqueeSD MP4s) can reach EOS before the
+    // render thread consumes its only staged sample; EOS moves the pipeline to
+    // Idle, so keep consuming after the loops finished or that frame is never
+    // uploaded and the item stays blank. updateFrame() still validates epochs.
+    if (videoInst_->isPipelineReady() || videoInst_->hasFinishedLoops()) {
         videoInst_->updateFrame();
         if (startupTracePending_ && startupOpenAt_ && videoInst_->getTexture()) {
             traceDrawableFrame();

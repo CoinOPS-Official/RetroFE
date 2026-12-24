@@ -109,6 +109,7 @@ public:
     SDL_Texture* getTexture() const override;
     bool usingGpuTexture() const override;
     uint64_t gpuFrameCount() const override { return gpuFrameCount_; }
+    void switchWatchdog() override;
     void updateFrame() override; // Renamed from draw
     void setNumLoops(int n) override;
     bool isPlaying() override;
@@ -292,6 +293,12 @@ private:
     bool loggedGpu_ = false;
     bool loggedUpload_ = false;
     uint64_t gpuFrameCount_ = 0;
+    uint64_t watchEpoch_ = 0;
+    uint64_t watchStartMs_ = 0;
+    uint64_t watchWaitedMs_ = 0;
+    std::atomic<uint64_t> emptyPrerollEpoch_{0};
+    uint64_t watchRequestId_ = 0;
+    int watchRetries_ = 0;
     std::atomic<bool> glPipelineActive_{false};
     std::atomic<bool> pendingCpuFallback_{false};
     bool disableInterop_ = false;
