@@ -56,6 +56,10 @@ std::unordered_set<std::filesystem::path> Utils::nonExistingDirectories;
 namespace fs = std::filesystem;
 
 std::shared_mutex Utils::fileCacheMutex;
+#ifndef _WIN32
+std::unordered_map<std::string, std::string> Utils::noCaseCache;
+std::unordered_map<std::string, std::shared_ptr<const Utils::LowerIndex>> Utils::lowerIndexCache;
+#endif
 
 Utils::Utils() = default;
 
@@ -345,10 +349,20 @@ bool Utils::findMatchingFile(std::string_view prefixNoExt,
     const fs::path absolutePath =
         (fs::path(Configuration::absolutePath) / fs::path(std::string(prefixNoExt))).lexically_normal();
 
-    const fs::path baseDirPath = absolutePath.parent_path();
+    fs::path baseDirPath = absolutePath.parent_path();
     const std::string baseFileName = absolutePath.filename().string();
 
     auto files = getOrPopulateFileSet(baseDirPath);
+#ifndef _WIN32
+    if (!files) {
+        // The folder may exist with different letter case (content made on Windows).
+        const std::string realDir = resolvePathNoCase(baseDirPath.string());
+        if (realDir != baseDirPath.string()) {
+            baseDirPath = fs::path(realDir);
+            files = getOrPopulateFileSet(baseDirPath);
+        }
+    }
+#endif
     if (!files) {
         LOG_FILECACHE("Skip", "Skipping non-existing directory: " + removeAbsolutePath(baseDirPath.string()));
         return false;
@@ -383,8 +397,106 @@ bool Utils::findMatchingFile(std::string_view prefixNoExt,
         }
     }
 
+#ifndef _WIN32
+    // Same file name with different letter case (exact names were tried first).
+    if (auto index = getLowerIndex(baseDirPath, files)) {
+        std::string lowerCandidate = Utils::toLower(baseFileName);
+        lowerCandidate.push_back('.');
+        const size_t lowerPrefixLen = lowerCandidate.length();
+        for (auto it = extsBegin; it != extsEnd; ++it) {
+            lowerCandidate.resize(lowerPrefixLen);
+            lowerCandidate.append(Utils::toLower(std::string(*it)));
+            auto found = index->find(lowerCandidate);
+            if (found != index->end()) {
+                outPath = (baseDirPath / found->second).string();
+                LOG_FILECACHE("Hit", removeAbsolutePath(baseDirPath.string()) + " contains " + found->second +
+                    " (case-insensitive match for '" + baseFileName + "')");
+                return true;
+            }
+        }
+    }
+#endif
+
     LOG_FILECACHE("Miss", removeAbsolutePath(baseDirPath.string()) + " does not contain file '" + baseFileName + "'");
     return false;
+}
+
+#ifndef _WIN32
+std::shared_ptr<const Utils::LowerIndex>
+Utils::getLowerIndex(const std::filesystem::path& directory, const std::shared_ptr<const FileSet>& files) {
+    if (!files) return {};
+    const std::string key = normalizeCacheKey(directory).string();
+    {
+        std::shared_lock lock(fileCacheMutex);
+        auto it = lowerIndexCache.find(key);
+        if (it != lowerIndexCache.end()) return it->second;
+    }
+    LowerIndex index;
+    index.reserve(files->size());
+    for (const auto& name : *files) {
+        auto [it, inserted] = index.emplace(Utils::toLower(name), name);
+        if (!inserted && name < it->second) it->second = name;   // deterministic if names differ only by case
+    }
+    auto ptr = std::make_shared<const LowerIndex>(std::move(index));
+    std::unique_lock lock(fileCacheMutex);
+    auto [it, inserted] = lowerIndexCache.emplace(key, std::move(ptr));
+    return it->second;
+}
+#endif
+
+std::string Utils::resolvePathNoCase(const std::string& path) {
+#ifdef _WIN32
+    return path;
+#else
+    namespace fs = std::filesystem;
+    if (path.empty()) return path;
+    {
+        std::shared_lock lock(fileCacheMutex);
+        auto it = noCaseCache.find(path);
+        if (it != noCaseCache.end()) return it->second.empty() ? path : it->second;
+    }
+    std::error_code ec;
+    if (fs::exists(fs::path(path), ec)) return path;
+
+    // Walk up to the deepest part that exists, then match the rest one part at a time.
+    const fs::path wanted = fs::path(path).lexically_normal();
+    std::vector<std::string> rest;
+    fs::path base = wanted;
+    while (!base.empty() && !fs::exists(base, ec)) {
+        rest.push_back(base.filename().string());
+        const fs::path parent = base.parent_path();
+        if (parent == base) break;
+        base = parent;
+    }
+    std::string result;
+    if (!base.empty() && !rest.empty()) {
+        fs::path cur = base;
+        bool ok = true;
+        for (auto part = rest.rbegin(); part != rest.rend() && ok; ++part) {
+            if (part->empty() || *part == "." || *part == "..") { ok = false; break; }
+            const std::string want = Utils::toLower(*part);
+            std::string best;
+            fs::directory_iterator it(cur, fs::directory_options::skip_permission_denied, ec), end;
+            if (ec) { ok = false; break; }
+            for (; it != end; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                const std::string name = it->path().filename().string();
+                if (Utils::toLower(name) == want && (best.empty() || name < best)) best = name;
+            }
+            if (best.empty()) ok = false;
+            else cur /= best;
+        }
+        if (ok) result = cur.string();
+    }
+    {
+        std::unique_lock lock(fileCacheMutex);
+        noCaseCache[path] = result;
+    }
+    if (result.empty()) return path;
+    LOG_INFO("FileCache", "Case-insensitive match: '" + removeAbsolutePath(path) + "' -> '" +
+        removeAbsolutePath(result) + "'");
+    return result;
+#endif
 }
 
 
