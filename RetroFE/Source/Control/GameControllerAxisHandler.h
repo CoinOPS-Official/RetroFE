@@ -31,5 +31,8 @@ private:
     SDL_GamepadAxis axis_;
     Sint16 min_;
     Sint16 max_;
-    bool pressed_{ false };
+    // One bit per controller slot. With an unnumbered binding (joyid -1) every
+    // controller feeds this handler; keeping the state per slot stops an idle
+    // second pad's "centred" reports from cancelling a direction held on another.
+    Uint32 pressedSlots_{ 0 };
 };
