@@ -26,18 +26,23 @@ GameControllerAxisHandler::GameControllerAxisHandler(int joyid, SDL_GamepadAxis 
 
 void GameControllerAxisHandler::reset()
 {
-    pressed_ = false;
+    pressedSlots_ = 0;
 }
 
 bool GameControllerAxisHandler::update(SDL_Event &e)
 {
     if (e.type != SDL_EVENT_GAMEPAD_AXIS_MOTION || (joyid_ != -1 && e.gaxis.which != static_cast<SDL_JoystickID>(joyid_)) || static_cast<SDL_GamepadAxis>(e.gaxis.axis) != axis_) return false;
-    pressed_ = (min_ <= e.gaxis.value && e.gaxis.value <= max_);
+    const Uint32 slot = static_cast<Uint32>(e.gaxis.which);
+    const Uint32 bit = slot < 32 ? (1u << slot) : 1u;
+    if (min_ <= e.gaxis.value && e.gaxis.value <= max_)
+        pressedSlots_ |= bit;
+    else
+        pressedSlots_ &= ~bit;
 
     return true;
 }
 
 bool GameControllerAxisHandler::pressed()
 {
-    return pressed_;
+    return pressedSlots_ != 0;
 }

@@ -10,18 +10,23 @@ JoyAxisHandler::JoyAxisHandler(int joyid, Uint8 axis, Sint16 min, Sint16 max)
 
 void JoyAxisHandler::reset()
 {
-    pressed_= false;
+    pressedSlots_ = 0;
 }
 
 bool JoyAxisHandler::update(SDL_Event &e)
 {
     if(e.type != SDL_EVENT_JOYSTICK_AXIS_MOTION || (joyid_ != -1 && e.jaxis.which != static_cast<SDL_JoystickID>(joyid_)) || e.jaxis.axis != axis_) return false;
-    pressed_ = (min_ <= e.jaxis.value && e.jaxis.value <= max_);
+    const Uint32 slot = static_cast<Uint32>(e.jaxis.which);
+    const Uint32 bit = slot < 32 ? (1u << slot) : 1u;
+    if (min_ <= e.jaxis.value && e.jaxis.value <= max_)
+        pressedSlots_ |= bit;
+    else
+        pressedSlots_ &= ~bit;
 
     return true;
 }
 
 bool JoyAxisHandler::pressed()
 {
-    return pressed_;
+    return pressedSlots_ != 0;
 }
